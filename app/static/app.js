@@ -1,6 +1,7 @@
 const NODES = ["planner", "executor", "critic", "reporter"];
 
 let currentAgentMode = "auto";
+let currentReportStyle = localStorage.getItem("deepsight-report-style") || "concise";
 let chatHistory = []; // [{ role: "user"|"assistant", content: "..." }]
 let currentSessionId = null;
 
@@ -625,6 +626,7 @@ async function sendMessage() {
         query,
         agent_mode: forceMode,
         retrieval_mode: elRetrievalMode.value,
+        report_style: currentReportStyle,
         max_iterations: 2,
         history: chatHistory.slice(-12),
         attachments: attachmentIds,
@@ -712,9 +714,10 @@ function handleStreamEvent(ev, userQuery, ui) {
   } else if (ev.type === "final_report") {
     const vCount = (ev.verified_citations || []).length;
     const hCount = (ev.hallucinated_citations || []).length;
+    const styleNames = { concise: "精简模式", audit: "审计模式", full: "全量模式" };
     elGraphStatusText.textContent = "研究完成 · 引用已校验";
     ui.meta.innerHTML = `
-      <span class="route-tag research">🔬 深度研究报告</span>
+      <span class="route-tag research">🔬 深度研究 · ${styleNames[currentReportStyle] || "精简模式"}</span>
       <span class="v-badge v-ok">已核验真实引用 ${vCount} 处</span>
       <span class="v-badge ${hCount > 0 ? "v-warn" : "v-ok"}">拦截幻觉引用 ${hCount} 处</span>
     `;
@@ -731,12 +734,25 @@ function handleStreamEvent(ev, userQuery, ui) {
   }
 }
 
-// 模式胶囊切换
-document.querySelectorAll(".mode-pill").forEach((btn) => {
+// 模式胶囊切换：路由模式 (自动/对话/研究) 与 呈现模式 (精简/审计/全量) 独立控制
+document.querySelectorAll("#agentModePills .mode-pill").forEach((btn) => {
   btn.addEventListener("click", () => {
-    document.querySelectorAll(".mode-pill").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll("#agentModePills .mode-pill").forEach((b) => b.classList.remove("active"));
     btn.classList.add("active");
     currentAgentMode = btn.getAttribute("data-mode");
+  });
+});
+
+document.querySelectorAll("#reportStylePills .mode-pill").forEach((btn) => {
+  if (btn.getAttribute("data-style") === currentReportStyle) {
+    document.querySelectorAll("#reportStylePills .mode-pill").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+  }
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("#reportStylePills .mode-pill").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    currentReportStyle = btn.getAttribute("data-style") || "concise";
+    localStorage.setItem("deepsight-report-style", currentReportStyle);
   });
 });
 

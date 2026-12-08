@@ -115,13 +115,19 @@ def create_daily_assistant_registry(retriever: HybridMultimodalRetriever | None 
     if retriever is not None:
         @reg.register()
         async def lookup_local_knowledge(
-            query: Annotated[str, Field(description="需要在本地私有知识库中顺带核实的关键词")],
-            top_k: Annotated[int, Field(description="返回条数", ge=1, le=4)] = 2,
+            query: Annotated[str, Field(description="需要在本地私有知识库/图库中查询的关键词或编号(如 IMG-U2811)")],
+            top_k: Annotated[int, Field(description="返回条数", ge=1, le=20)] = 4,
         ) -> list[dict[str, Any]]:
-            """当用户在日常聊天中顺带提到本地知识库文档内容时，轻量查询相关片段."""
-            hits = await retriever.retrieve(query=query, top_k=top_k, mode="hybrid", modality="text")
+            """当用户在对话中提到本地知识库文档或已上传图片时，查询匹配的文本与图像描述."""
+            hits = await retriever.retrieve(query=query, top_k=top_k, mode="hybrid", modality=None)
             return [
-                {"chunk_id": h.chunk.chunk_id, "title": h.chunk.title, "content": h.chunk.content}
+                {
+                    "chunk_id": h.chunk.chunk_id,
+                    "modality": h.chunk.modality,
+                    "title": h.chunk.title,
+                    "path": h.chunk.metadata.get("path", ""),
+                    "content": h.chunk.content,
+                }
                 for h in hits
             ]
 
@@ -226,6 +232,7 @@ class GeneralChatAgent:
         self,
         user_message: str,
         history: list[dict[str, str]] | None = None,
+        report_style: str = "concise",
         tracer: TraceCollector | None = None,
     ) -> dict[str, Any]:
         """执行一轮带历史记忆与自动工具调用的日常对话."""
@@ -241,8 +248,14 @@ class GeneralChatAgent:
             reply = self._offline_smart_reply(user_message, trimmed_history, used_tools)
             return {"reply": reply, "used_tools": used_tools}
 
+        style_hint = {
+            "concise": "当前呈现偏好：精简模式（若涉及检索结果展示，只陈列命中项，不列无关排除清单）。",
+            "audit": "当前呈现偏好：审计模式（若涉及检索结果展示，同时列出命中项与排除项及排除原因）。",
+            "full": "当前呈现偏好：全量模式（若涉及知识库/图库盘点，对所有条目包括不相关项也逐一完整描述）。",
+        }.get(report_style, "")
+
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": self.SYSTEM_PROMPT},
+            {"role": "system", "content": f"{self.SYSTEM_PROMPT}\n{style_hint}".strip()},
             *trimmed_history,
             {"role": "user", "content": user_message},
         ]

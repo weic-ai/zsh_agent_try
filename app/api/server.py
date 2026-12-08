@@ -48,6 +48,7 @@ class AgentStreamRequest(BaseModel):
     query: str = Field(default="", max_length=2000, description="用户输入消息（有附件时允许为空）")
     agent_mode: str = Field(default="auto", pattern="^(auto|chat|research)$")
     retrieval_mode: str = Field(default="hybrid", pattern="^(hybrid|bm25|vector)$")
+    report_style: str = Field(default="concise", pattern="^(concise|audit|full)$")
     max_iterations: int = Field(default=2, ge=1, le=4)
     history: list[ChatTurnItem] = Field(default_factory=list)
     attachments: list[str] = Field(default_factory=list, max_length=6, description="已上传附件的 file_id 列表")
@@ -718,6 +719,7 @@ async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
                 chat_res = await runtime.chat_agent.chat_turn(
                     user_message=effective_query,
                     history=hist_dicts,
+                    report_style=req.report_style,
                     tracer=tracer,
                 )
                 done_chat = {
@@ -737,6 +739,7 @@ async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
             async for ev, state in runtime.agent.research_stream(
                 query=effective_query,
                 retrieval_mode=req.retrieval_mode,
+                report_style=req.report_style,
                 tracer=tracer,
             ):
                 final_state = state

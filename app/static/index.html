@@ -97,10 +97,17 @@
 
         <div class="composer-area">
           <div class="toolbar-row">
-            <div class="mode-pills" id="agentModePills">
-              <button class="mode-pill active" data-mode="auto">自动</button>
-              <button class="mode-pill" data-mode="chat">对话</button>
-              <button class="mode-pill" data-mode="research">研究</button>
+            <div class="header-right">
+              <div class="mode-pills" id="agentModePills">
+                <button class="mode-pill active" data-mode="auto" type="button">自动</button>
+                <button class="mode-pill" data-mode="chat" type="button">对话</button>
+                <button class="mode-pill" data-mode="research" type="button">研究</button>
+              </div>
+              <div class="mode-pills" id="reportStylePills">
+                <button class="mode-pill active" data-style="concise" type="button" title="精简模式：只陈列命中项，不列排除清单">精简</button>
+                <button class="mode-pill" data-style="audit" type="button" title="审计模式：命中项 + 排除项及原因，核对检索是否漏召">审计</button>
+                <button class="mode-pill" data-style="full" type="button" title="全量模式：连不相关的也逐张/逐条描述，盘点整个图库或知识库">全量</button>
+              </div>
             </div>
             <div class="mode-group">
               <label for="retrievalMode">检索</label>

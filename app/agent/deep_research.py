@@ -32,6 +32,7 @@ class ResearchState:
 
     query: str
     retrieval_mode: str = "hybrid"  # "hybrid" | "bm25" | "vector"
+    report_style: str = "concise"  # "concise"(精简) | "audit"(审计) | "full"(全量)
     max_iterations: int = 2
     sub_queries: list[str] = field(default_factory=list)
     pending_queries: list[str] = field(default_factory=list)
@@ -129,11 +130,15 @@ class DeepResearchAgent:
         if not unique_queries:
             return {"iteration": state.iteration, "executed": [], "skipped_duplicates": skipped_dups}
 
-        # 并发触发所有子问题的文本混合检索 + 主问题的跨模态图像检索
+        # 并发触发所有子问题的文本混合检索 + 主问题的跨模态图像检索（全量模式下放宽召回上限以盘点整库）
+        is_full = state.report_style == "full"
+        text_top_k = 15 if is_full else (4 if state.report_style == "audit" else 3)
+        img_top_k = 20 if is_full else (6 if state.report_style == "audit" else 4)
+
         text_tasks = [
             self.retriever.retrieve(
                 query=q,
-                top_k=3,
+                top_k=text_top_k,
                 mode=state.retrieval_mode,
                 modality="text",
                 tracer=tracer,
@@ -142,7 +147,7 @@ class DeepResearchAgent:
         ]
         img_task = self.retriever.retrieve(
             query=" ".join(unique_queries),
-            top_k=4,
+            top_k=img_top_k,
             mode=state.retrieval_mode,
             modality="image",
             tracer=tracer,
@@ -186,6 +191,34 @@ class DeepResearchAgent:
                     "bm25_rank": ih.bm25_rank,
                     "vector_rank": ih.vector_rank,
                 }
+
+        # 全量模式下：把库中未被检索词直接命中的其余图片/文档也补齐进候选池，支持真正盘点整库
+        if is_full:
+            for ck in self.retriever.chunks[:20]:
+                if ck.modality == "image" and ck.chunk_id not in state.image_evidences:
+                    state.image_evidences[ck.chunk_id] = {
+                        "img_id": ck.chunk_id,
+                        "title": ck.title,
+                        "category": ck.metadata.get("category", "general"),
+                        "path": ck.metadata.get("path", ""),
+                        "description": ck.content,
+                        "score": 0.0,
+                        "bm25_rank": None,
+                        "vector_rank": None,
+                    }
+                elif ck.modality == "text" and ck.chunk_id not in state.text_evidences:
+                    state.text_evidences[ck.chunk_id] = {
+                        "chunk_id": ck.chunk_id,
+                        "doc_id": ck.doc_id,
+                        "title": ck.title,
+                        "section": ck.metadata.get("section", ck.title),
+                        "category": ck.metadata.get("category", "general"),
+                        "content": ck.content,
+                        "score": 0.0,
+                        "bm25_rank": None,
+                        "vector_rank": None,
+                        "matched_query": "(全量盘点补齐)",
+                    }
 
         return {
             "iteration": state.iteration,
@@ -239,9 +272,29 @@ class DeepResearchAgent:
         return {"passed": False, "note": note, "followup_queries": [followup]}
 
     async def _reporter_node(self, state: ResearchState, tracer: TraceCollector | None) -> dict[str, Any]:
-        """节点 4：强制引用溯源报告生成 + 正则幻觉引用校验器 (Citation Grounding Verifier)."""
-        ranked_texts = sorted(state.text_evidences.values(), key=lambda x: x["score"], reverse=True)[:5]
-        ranked_imgs = sorted(state.image_evidences.values(), key=lambda x: x["score"], reverse=True)[:4]
+        """节点 4：强制引用溯源报告生成（支持精简 / 审计 / 全量三种呈现模式）+ 正则幻觉引用校验器."""
+        text_limit = 15 if state.report_style == "full" else (6 if state.report_style == "audit" else 5)
+        img_limit = 20 if state.report_style == "full" else (6 if state.report_style == "audit" else 4)
+        ranked_texts = sorted(state.text_evidences.values(), key=lambda x: x["score"], reverse=True)[:text_limit]
+        ranked_imgs = sorted(state.image_evidences.values(), key=lambda x: x["score"], reverse=True)[:img_limit]
+
+        style_rules = {
+            "concise": (
+                "【当前呈现模式：精简模式】\n"
+                "- 只直接陈列和分析与用户问题真正相关的命中结果；\n"
+                "- 严禁输出『未陈列的不相关图片/文档』、『排除清单』或解释为什么排除其他无关候选，保持报告干净聚焦！"
+            ),
+            "audit": (
+                "【当前呈现模式：审计模式】\n"
+                "- 第一部分陈列命中项（详细回答问题并展示相关证据/图片）；\n"
+                "- 第二部分专门输出『检索审计：排除项及原因』表格，列出下方候选池中与本问题无关而被排除的编号、标题及排除理由，方便用户核对检索是否漏召。"
+            ),
+            "full": (
+                "【当前呈现模式：全量模式】\n"
+                "- 对下方提供的全部候选文档与全部图片进行完整盘点与逐条/逐张描述（即使与当前提问不直接相关的条目也要逐一列出描述并标注编号/展示图片），用于全面盘点整个知识库/图库。"
+            ),
+        }
+        active_style_rule = style_rules.get(state.report_style, style_rules["concise"])
 
         if self.llm.config.provider != "mock" and (ranked_texts or ranked_imgs):
             evidence_block = "\n\n".join(
@@ -256,11 +309,12 @@ class DeepResearchAgent:
                     "role": "system",
                     "content": (
                         "你是 DeepSight 多模态深度研究报告撰写器 Reporter。\n"
-                        "要求：\n"
-                        "1. 严格基于下方提供的【检索文档证据】与【检索多模态图像资产】回答用户问题（若只有图像资产命中，直接基于图像视觉描述进行陈列与分析，切勿声称未检索到内容！）；\n"
-                        "2. 每一条事实或匹配图片末尾必须标注真实证据编号，格式如 [DOC-201#C02] 或 [IMG-UXXXX]；\n"
-                        "3. 当用户要求展示/陈列图片且图像存在预览路径时，可在对应条目下用 Markdown 图片语法 `![标题](预览路径)` 直接把命中图片陈列出来；\n"
-                        "4. 严禁编造未在证据列表中出现的编号；若某张召回图片与用户问题无关（例如找鸭血粉丝汤但某张图是别的），请如实区分只陈列真正相关的图片。"
+                        f"{active_style_rule}\n"
+                        "通用规范：\n"
+                        "1. 严格基于下方提供的【检索文档证据】与【检索多模态图像资产】作答；\n"
+                        "2. 每一条事实或图片介绍末尾必须标注真实证据编号，格式如 [DOC-201#C02] 或 [IMG-UXXXX]；\n"
+                        "3. 陈列图片且存在预览路径时，用 Markdown 图片语法 `![标题](预览路径)` 将图片展示出来；\n"
+                        "4. 严禁编造未在证据列表中出现的编号。"
                     ),
                 },
                 {
@@ -367,11 +421,13 @@ class DeepResearchAgent:
         self,
         query: str,
         retrieval_mode: str = "hybrid",
+        report_style: str = "concise",
         tracer: TraceCollector | None = None,
     ) -> ResearchState:
         state = ResearchState(
             query=query,
             retrieval_mode=retrieval_mode,
+            report_style=report_style,
             max_iterations=self.max_iterations,
         )
         return await self.graph.run(state, tracer=tracer)
@@ -380,11 +436,13 @@ class DeepResearchAgent:
         self,
         query: str,
         retrieval_mode: str = "hybrid",
+        report_style: str = "concise",
         tracer: TraceCollector | None = None,
     ) -> AsyncIterator[tuple[GraphStepEvent, ResearchState]]:
         state = ResearchState(
             query=query,
             retrieval_mode=retrieval_mode,
+            report_style=report_style,
             max_iterations=self.max_iterations,
         )
         async for ev in self.graph.run_stream(state, tracer=tracer):
