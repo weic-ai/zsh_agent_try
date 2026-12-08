@@ -2,6 +2,7 @@ const NODES = ["planner", "executor", "critic", "reporter"];
 
 let currentAgentMode = "auto";
 let chatHistory = []; // [{ role: "user"|"assistant", content: "..." }]
+let currentSessionId = null;
 
 const elEngineBadge = document.getElementById("engineBadge");
 const elKbBadge = document.getElementById("kbBadge");
@@ -18,6 +19,186 @@ const elDocCountBadge = document.getElementById("docCountBadge");
 const elImgCountBadge = document.getElementById("imgCountBadge");
 const elTraceList = document.getElementById("traceList");
 const elTraceSummaryTag = document.getElementById("traceSummaryTag");
+
+// ---------------- 主题切换 ----------------
+const elBtnTheme = document.getElementById("btnTheme");
+
+function applyTheme(theme, persist = true) {
+  document.documentElement.setAttribute("data-theme", theme);
+  document.documentElement.style.colorScheme = theme;
+  if (persist) localStorage.setItem("deepsight-theme", theme);
+  if (elBtnTheme) {
+    elBtnTheme.textContent = theme === "dark" ? "☀️" : "🌙";
+    elBtnTheme.title = theme === "dark" ? "切换到浅色主题" : "切换到深色主题";
+    elBtnTheme.setAttribute("aria-label", elBtnTheme.title);
+  }
+}
+
+if (elBtnTheme) {
+  applyTheme(document.documentElement.getAttribute("data-theme") || "dark", false);
+  elBtnTheme.addEventListener("click", () => {
+    const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+    applyTheme(next);
+  });
+}
+
+// ---------------- 历史会话管理（localStorage） ----------------
+const SESSION_LIST_KEY = "deepsight-sessions";
+const ACTIVE_SESSION_KEY = "deepsight-active-session";
+const MAX_SESSIONS = 30;
+
+function readSessions() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SESSION_LIST_KEY) || "[]");
+    if (!Array.isArray(raw)) return [];
+    return raw.filter((s) => s && s.id && Array.isArray(s.messages));
+  } catch (err) {
+    return [];
+  }
+}
+
+function writeSessions(sessions) {
+  localStorage.setItem(SESSION_LIST_KEY, JSON.stringify(sessions));
+}
+
+function formatSessionTime(ts) {
+  if (!ts) return "";
+  const d = new Date(ts);
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  if (d.toDateString() === now.toDateString()) return hm;
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}`;
+}
+
+function persistCurrentSession() {
+  if (!chatHistory.length) return;
+  const sessions = readSessions();
+  const firstUser = chatHistory.find((m) => m.role === "user");
+  const title = (firstUser ? firstUser.content : "新会话").replace(/\s+/g, " ").trim().slice(0, 22) || "新会话";
+  if (!currentSessionId) {
+    currentSessionId = `s-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  }
+  const record = {
+    id: currentSessionId,
+    title,
+    updatedAt: Date.now(),
+    messages: chatHistory.map((m) => ({ role: m.role, content: m.content })),
+  };
+  const idx = sessions.findIndex((s) => s.id === currentSessionId);
+  if (idx >= 0) sessions[idx] = record;
+  else sessions.unshift(record);
+  sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  writeSessions(sessions.slice(0, MAX_SESSIONS));
+  localStorage.setItem(ACTIVE_SESSION_KEY, currentSessionId);
+  renderSessionList();
+}
+
+function renderSessionList() {
+  const list = document.getElementById("sessionList");
+  if (!list) return;
+  const sessions = readSessions().sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  if (!sessions.length) {
+    list.innerHTML = `<div class="session-empty">暂无历史会话</div>`;
+    return;
+  }
+  list.innerHTML = sessions.map((s) => {
+    const turns = Math.floor((s.messages || []).length / 2);
+    const active = s.id === currentSessionId ? " active" : "";
+    return `
+      <div class="session-item${active}" data-session-id="${escapeHtml(s.id)}" role="button" tabindex="0">
+        <div class="session-item-main">
+          <div class="session-title">${escapeHtml(s.title || "未命名会话")}</div>
+          <div class="session-meta">${formatSessionTime(s.updatedAt)} · ${turns} 轮</div>
+        </div>
+        <button class="session-del" type="button" data-delete-session="${escapeHtml(s.id)}" title="删除会话" aria-label="删除会话">🗑</button>
+      </div>`;
+  }).join("");
+}
+
+function appendAssistantBubble(text) {
+  const row = document.createElement("div");
+  row.className = "msg-row assistant";
+  row.innerHTML = `
+    <div class="msg-meta">DeepSight Agent</div>
+    <div class="msg-bubble md-content">${renderMarkdown(text)}</div>
+  `;
+  elChatStream.appendChild(row);
+}
+
+function showWelcome() {
+  elChatStream.innerHTML = `<div class="welcome-box" id="welcomeBox">输入问题，或导入文档开始深度研究。</div>`;
+}
+
+function resetEvidenceAndTrace() {
+  elDocCountBadge.textContent = "0";
+  elImgCountBadge.textContent = "0";
+  elTextEvidenceList.innerHTML = `<div class="empty-small">暂无检索证据</div>`;
+  elImageEvidenceList.innerHTML = `<div class="empty-small">暂无图像证据</div>`;
+  elTraceSummaryTag.textContent = "--";
+  elTraceList.innerHTML = "暂无追踪记录";
+}
+
+function loadSession(id) {
+  const session = readSessions().find((s) => s.id === id);
+  if (!session) return;
+  currentSessionId = id;
+  chatHistory = session.messages.map((m) => ({ role: m.role, content: m.content }));
+  elChatStream.innerHTML = "";
+  for (const msg of chatHistory) {
+    if (msg.role === "user") appendUserBubble(msg.content);
+    else appendAssistantBubble(msg.content);
+  }
+  if (!chatHistory.length) showWelcome();
+  updateMemoryCounter();
+  resetDagUI();
+  resetEvidenceAndTrace();
+  localStorage.setItem(ACTIVE_SESSION_KEY, id);
+  renderSessionList();
+  closeSessionDrawer();
+}
+
+function startNewSession() {
+  persistCurrentSession();
+  currentSessionId = null;
+  chatHistory = [];
+  localStorage.removeItem(ACTIVE_SESSION_KEY);
+  updateMemoryCounter();
+  resetDagUI();
+  resetEvidenceAndTrace();
+  showWelcome();
+  renderSessionList();
+  closeSessionDrawer();
+}
+
+function deleteSession(id) {
+  if (!confirm("删除该历史会话？此操作无法撤销。")) return;
+  const sessions = readSessions().filter((s) => s.id !== id);
+  writeSessions(sessions);
+  if (currentSessionId === id) {
+    currentSessionId = null;
+    chatHistory = [];
+    localStorage.removeItem(ACTIVE_SESSION_KEY);
+    updateMemoryCounter();
+    resetDagUI();
+    resetEvidenceAndTrace();
+    showWelcome();
+  }
+  renderSessionList();
+}
+
+function openSessionDrawer() {
+  renderSessionList();
+  document.getElementById("sessionOverlay").classList.remove("hidden");
+  document.getElementById("sessionDrawer").classList.remove("hidden");
+}
+
+function closeSessionDrawer() {
+  const overlay = document.getElementById("sessionOverlay");
+  const drawer = document.getElementById("sessionDrawer");
+  if (overlay) overlay.classList.add("hidden");
+  if (drawer) drawer.classList.add("hidden");
+}
 
 function escapeHtml(str) {
   return String(str || "")
@@ -143,7 +324,7 @@ function renderMarkdown(md) {
 
 function updateMemoryCounter() {
   const turns = Math.floor(chatHistory.length / 2);
-  elMemoryTag.textContent = `上下文记忆: ${turns} 轮`;
+  elMemoryTag.textContent = `记忆 ${turns} 轮`;
 }
 
 async function refreshStatus() {
@@ -151,13 +332,13 @@ async function refreshStatus() {
     const res = await fetch("/api/status");
     const data = await res.json();
     if (data.is_live_llm) {
-      elEngineBadge.textContent = `真实模型: ${data.provider} (${data.model})`;
+      elEngineBadge.textContent = `真实模型 · ${data.model}`;
       elEngineBadge.classList.add("live");
     } else {
-      elEngineBadge.textContent = "离线高仿真引擎 (Mock 双模免 Key)";
+      elEngineBadge.textContent = "离线 Mock";
       elEngineBadge.classList.remove("live");
     }
-    elKbBadge.textContent = `多模态知识库: ${data.text_chunk_count} 文本块 + ${data.image_chunk_count} 图像`;
+    elKbBadge.textContent = `${data.text_chunk_count} 文本 · ${data.image_chunk_count} 图像`;
     if (data.public_demo_locked) {
       document.getElementById("btnOpenKey").classList.add("hidden");
     }
@@ -399,7 +580,7 @@ async function sendMessage() {
     assistantUI.bubble.innerHTML = `<span class="muted-text">请求异常: ${escapeHtml(err.message)}</span>`;
   } finally {
     elBtnRun.disabled = false;
-    elBtnRun.textContent = "发送消息";
+    elBtnRun.textContent = "发送";
     elChatStream.scrollTop = elChatStream.scrollHeight;
   }
 }
@@ -426,13 +607,14 @@ function handleStreamEvent(ev, userQuery, ui) {
     chatHistory.push({ role: "user", content: userQuery });
     chatHistory.push({ role: "assistant", content: ev.reply_markdown });
     updateMemoryCounter();
+    persistCurrentSession();
   } else if (ev.type === "node_start") {
     const nodeEl = document.getElementById(`node-${ev.node}`);
     if (nodeEl) {
       nodeEl.classList.remove("done");
       nodeEl.classList.add("running");
     }
-    elGraphStatusText.textContent = `Step ${ev.step_index}: 正在执行状态机节点 [${ev.node.toUpperCase()}]`;
+    elGraphStatusText.textContent = `Step ${ev.step_index} · ${ev.node}`;
     ui.bubble.innerHTML = `<span class="muted-text">状态机运行中 -> 当前节点: <strong>${escapeHtml(ev.node.toUpperCase())}</strong> ...</span>`;
   } else if (ev.type === "node_end") {
     const nodeEl = document.getElementById(`node-${ev.node}`);
@@ -457,7 +639,7 @@ function handleStreamEvent(ev, userQuery, ui) {
   } else if (ev.type === "final_report") {
     const vCount = (ev.verified_citations || []).length;
     const hCount = (ev.hallucinated_citations || []).length;
-    elGraphStatusText.textContent = "StateGraph 全部节点执行完毕 · 引用校验通过";
+    elGraphStatusText.textContent = "研究完成 · 引用已校验";
     ui.meta.innerHTML = `
       <span class="route-tag research">🔬 深度研究报告</span>
       <span class="v-badge v-ok">已核验真实引用 ${vCount} 处</span>
@@ -470,6 +652,7 @@ function handleStreamEvent(ev, userQuery, ui) {
     chatHistory.push({ role: "user", content: userQuery });
     chatHistory.push({ role: "assistant", content: ev.report_markdown });
     updateMemoryCounter();
+    persistCurrentSession();
   } else if (ev.type === "error") {
     ui.bubble.innerHTML = `<span class="muted-text">服务端报错：${escapeHtml(ev.message)}</span>`;
   }
@@ -484,12 +667,21 @@ document.querySelectorAll(".mode-pill").forEach((btn) => {
   });
 });
 
-// 清空对话记忆
-document.getElementById("btnClearChat").addEventListener("click", () => {
-  chatHistory = [];
-  updateMemoryCounter();
-  resetDagUI();
-  elChatStream.innerHTML = `<div class="welcome-box" id="welcomeBox">已清空多轮对话记忆，随时开始新话题！</div>`;
+// 会话管理交互
+document.getElementById("btnNewSession").addEventListener("click", startNewSession);
+document.getElementById("btnOpenSessions").addEventListener("click", openSessionDrawer);
+document.getElementById("btnCloseSessions").addEventListener("click", closeSessionDrawer);
+document.getElementById("sessionOverlay").addEventListener("click", closeSessionDrawer);
+
+document.getElementById("sessionList").addEventListener("click", (e) => {
+  const del = e.target.closest("[data-delete-session]");
+  if (del) {
+    e.stopPropagation();
+    deleteSession(del.getAttribute("data-delete-session"));
+    return;
+  }
+  const item = e.target.closest(".session-item");
+  if (item) loadSession(item.getAttribute("data-session-id"));
 });
 
 // 点击报告角标高亮右侧证据卡片
@@ -592,5 +784,17 @@ document.getElementById("btnSaveKey").addEventListener("click", () => {
 document.getElementById("btnClearKey").addEventListener("click", () => {
   submitApiKey("clear");
 });
+
+
+// 恢复上次会话
+(function restoreActiveSession() {
+  const activeId = localStorage.getItem(ACTIVE_SESSION_KEY);
+  if (activeId && readSessions().some((s) => s.id === activeId)) {
+    loadSession(activeId);
+  } else {
+    localStorage.removeItem(ACTIVE_SESSION_KEY);
+    renderSessionList();
+  }
+})();
 
 refreshStatus();

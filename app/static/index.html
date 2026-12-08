@@ -3,34 +3,44 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>DeepSight Studio — 全能多轮对话 &amp; 多模态深度研究 Agent 工作台</title>
+  <title>DeepSight Studio</title>
+  <script>
+    (function () {
+      var saved = localStorage.getItem("deepsight-theme");
+      var forced = new URLSearchParams(location.search).get("theme");
+      if (forced === "light" || forced === "dark") {
+        saved = forced;
+        localStorage.setItem("deepsight-theme", forced);
+      }
+      var theme = saved || (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+      document.documentElement.setAttribute("data-theme", theme);
+      document.documentElement.style.colorScheme = theme;
+    })();
+  </script>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <div class="brand-logo">DS</div>
-      <div>
-        <div class="brand-title">DeepSight Studio <span class="version-tag">v1.2 双核智能路由</span></div>
-        <div class="brand-sub">智能意图路由 · 多轮记忆日常对话 &amp; 工具调用 · StateGraph 混合 RAG 防幻觉研究</div>
-      </div>
+      <div class="brand-title">DeepSight Studio</div>
     </div>
     <div class="topbar-actions">
-      <div id="engineBadge" class="status-pill">正在连接引擎...</div>
+      <div id="engineBadge" class="status-pill">连接中…</div>
       <div id="kbBadge" class="kb-pill">知识库 -- 块</div>
-      <button id="btnOpenIngest" class="btn btn-ghost">+ 导入文档入库</button>
-      <button id="btnOpenKey" class="btn btn-ghost">API 密钥模式</button>
+      <button id="btnOpenSessions" class="btn btn-ghost" type="button">历史</button>
+      <button id="btnTheme" class="btn btn-ghost theme-toggle" type="button" title="切换主题">☀️</button>
+      <button id="btnOpenIngest" class="btn btn-ghost">导入文档</button>
+      <button id="btnOpenKey" class="btn btn-ghost">模型设置</button>
     </div>
   </header>
 
   <main class="workspace">
-    <!-- 左栏：多轮对话画布 + 状态机流转条 + 底部输入框 -->
     <section class="main-col">
-      <!-- 有向图状态机实时节点可视化（当触发知识库深度研究时自动亮灯） -->
       <div class="card graph-card">
         <div class="card-header">
-          <span class="card-title">双核路由与 StateGraph 状态机监控</span>
-          <span id="graphStatusText" class="route-banner">智能自动路由就绪 · 日常聊天与深度研究自适应</span>
+          <span class="card-title">状态机</span>
+          <span id="graphStatusText" class="route-banner">自动路由就绪</span>
         </div>
         <div class="dag-row">
           <div class="dag-node" id="node-planner">
@@ -39,7 +49,7 @@
               <span class="node-name">Planner</span>
               <span class="node-time" id="time-planner">--</span>
             </div>
-            <div class="node-desc">复杂问题正交拆解</div>
+            <div class="node-desc">拆解问题</div>
           </div>
           <div class="dag-arrow">→</div>
           <div class="dag-node" id="node-executor">
@@ -48,7 +58,7 @@
               <span class="node-name">Executor</span>
               <span class="node-time" id="time-executor">--</span>
             </div>
-            <div class="node-desc">指纹去重 + 并发双路召回</div>
+            <div class="node-desc">并发检索</div>
           </div>
           <div class="dag-arrow">⇄</div>
           <div class="dag-node" id="node-critic">
@@ -57,7 +67,7 @@
               <span class="node-name">Critic</span>
               <span class="node-time" id="time-critic">--</span>
             </div>
-            <div class="node-desc">证据充分性与防死循环</div>
+            <div class="node-desc">证据核验</div>
           </div>
           <div class="dag-arrow">→</div>
           <div class="dag-node" id="node-reporter">
@@ -66,150 +76,139 @@
               <span class="node-name">Reporter</span>
               <span class="node-time" id="time-reporter">--</span>
             </div>
-            <div class="node-desc">溯源合成 + 幻觉引用拦截</div>
+            <div class="node-desc">报告合成</div>
           </div>
         </div>
         <div id="subQueryBox" class="subquery-box hidden"></div>
       </div>
 
-      <!-- 多轮对话与研究报告时间流 -->
       <div class="card chat-card">
         <div class="card-header">
-          <span class="card-title">多轮对话与深度研究画布</span>
+          <span class="card-title">对话</span>
           <div class="header-right">
-            <span id="memoryTag" class="muted-text">上下文记忆: 0 轮</span>
-            <button id="btnClearChat" class="btn btn-mini">清空对话</button>
+            <span id="memoryTag" class="muted-text">记忆 0 轮</span>
+            <button id="btnNewSession" class="btn btn-mini" type="button">新建</button>
           </div>
         </div>
 
         <div id="chatStream" class="chat-stream">
-          <div class="welcome-box" id="welcomeBox">
-            <h4>欢迎使用 DeepSight 全能智能体！现在它同时拥有「日常对话」与「深度研究」双核能力：</h4>
-            <ul>
-              <li>💬 <strong>日常聊天 / 编程 / 工具调用</strong>：直接跟它打招呼、连续多轮追问、让它写 C++/Python 代码、查当前时间或做精确数学计算；</li>
-              <li>🔬 <strong>私有知识库深度研究</strong>：当问到知识库专有内容（或手动切到深度研究模式）时，自动启动四节点 <code>StateGraph</code> 翻阅图文资料并生成带 <code>[DOC-xxx]</code> 溯源角标的严谨报告。</li>
-            </ul>
-          </div>
+          <div class="welcome-box" id="welcomeBox">输入问题，或导入文档开始深度研究。</div>
         </div>
 
-        <!-- 底部模式切换与输入区 -->
         <div class="composer-area">
           <div class="toolbar-row">
             <div class="mode-pills" id="agentModePills">
-              <button class="mode-pill active" data-mode="auto">✨ 智能自动路由</button>
-              <button class="mode-pill" data-mode="chat">💬 日常对话助手</button>
-              <button class="mode-pill" data-mode="research">🔬 知识库深度研究</button>
+              <button class="mode-pill active" data-mode="auto">自动</button>
+              <button class="mode-pill" data-mode="chat">对话</button>
+              <button class="mode-pill" data-mode="research">研究</button>
             </div>
             <div class="mode-group">
-              <label for="retrievalMode">RAG 策略：</label>
+              <label for="retrievalMode">检索</label>
               <select id="retrievalMode">
-                <option value="hybrid" selected>Hybrid RRF 双路融合</option>
-                <option value="bm25">仅 Okapi BM25</option>
-                <option value="vector">仅稠密向量</option>
+                <option value="hybrid" selected>混合 RRF</option>
+                <option value="bm25">BM25</option>
+                <option value="vector">向量</option>
               </select>
             </div>
           </div>
 
           <div class="preset-row">
-            <span class="preset-label">试一试：</span>
-            <button class="chip" data-q="你好！现在是几点几分、星期几？顺便帮我精确算一下 (1024 * 365) / 7 等于多少">
-              💬 日常聊天 + 时间/计算器工具
-            </button>
-            <button class="chip" data-q="帮我用 C++ 写一个简洁的二分查找函数，并讲讲边界注意点">
-              💻 写 C++ 代码辅导
-            </button>
-            <button class="chip" data-q="线上报 ERR-HNSW-4029 怎么处理？同时如何防止 Agent 状态机死循环把 Token 烧光？">
-              🔬 知识库深度溯源研究
-            </button>
+            <span class="preset-label">示例</span>
+            <button class="chip" data-q="你好！现在是几点几分、星期几？顺便帮我精确算一下 (1024 * 365) / 7 等于多少">时间 / 计算</button>
+            <button class="chip" data-q="帮我用 C++ 写一个简洁的二分查找函数，并讲讲边界注意点">写代码</button>
+            <button class="chip" data-q="线上报 ERR-HNSW-4029 怎么处理？同时如何防止 Agent 状态机死循环把 Token 烧光？">深度研究</button>
           </div>
 
           <div id="attachBar" class="attach-bar hidden"></div>
           <div class="input-row" id="dropZone">
-            <button id="btnAttach" class="btn btn-ghost attach-btn" title="上传图片 / PDF / Word / TXT / Markdown">📎</button>
+            <button id="btnAttach" class="btn btn-ghost attach-btn" title="上传图片 / PDF / Word / 文本">📎</button>
             <input id="fileInput" type="file" multiple class="hidden"
               accept=".png,.jpg,.jpeg,.webp,.gif,.bmp,.pdf,.docx,.txt,.md,.markdown,.py,.cpp,.c,.h,.java,.js,.json,.csv,.log" />
-            <textarea id="queryInput" rows="2" placeholder="聊天、写代码、问知识库；点 📎 或直接拖拽/粘贴图片和文件（图片可直接提问，文档自动入库）..."></textarea>
-            <button id="btnRun" class="btn btn-primary">发送消息</button>
+            <textarea id="queryInput" rows="2" placeholder="输入问题，或拖拽文件 / 图片…"></textarea>
+            <button id="btnRun" class="btn btn-primary">发送</button>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- 右栏：多模态图表证据 + RRF 双路排名卡片 + 全链路 Tracing -->
     <aside class="side-col">
       <div class="card">
         <div class="card-header">
-          <span class="card-title">多模态视觉与架构图资产召回</span>
+          <span class="card-title">图像证据</span>
           <span id="imgCountBadge" class="count-tag">0</span>
         </div>
         <div id="imageEvidenceList" class="evidence-list empty-small">
-          触发深度研究时，命中的架构图或工业视觉样本将在此处实时渲染
+          暂无图像证据
         </div>
       </div>
 
       <div class="card">
         <div class="card-header">
-          <span class="card-title">双路混合检索证据池 (点击报告角标定位)</span>
+          <span class="card-title">检索证据</span>
           <span id="docCountBadge" class="count-tag">0</span>
         </div>
         <div id="textEvidenceList" class="evidence-list empty-small">
-          展示每个分块的标题面包屑、RRF 融合得分、BM25 排名与向量排名
+          暂无检索证据
         </div>
       </div>
 
       <div class="card">
         <div class="card-header">
-          <span class="card-title">全链路可观测性 Tracing 瀑布流</span>
+          <span class="card-title">链路追踪</span>
           <span id="traceSummaryTag" class="muted-text">--</span>
         </div>
         <div id="traceList" class="trace-list empty-small">
-          实时记录每次意图路由、工具调用、向量化与大模型推理耗时
+          暂无追踪记录
         </div>
       </div>
     </aside>
   </main>
 
-  <!-- 弹窗 1：导入自定义 Markdown 文档入库 -->
   <div id="ingestModal" class="modal-backdrop hidden">
     <div class="modal">
       <div class="modal-header">
-        <h3>导入自定义 Markdown 文档入库</h3>
+        <h3>导入文档</h3>
         <button class="close-btn" data-close="ingestModal">✕</button>
       </div>
-      <p class="modal-tip">
-        系统将使用 <code>SemanticChunker</code> 自动识别 <code># / ##</code> 标题层级，为每个切片注入章节面包屑并实时重建 BM25 与稠密向量双索引。
-      </p>
-      <label class="field-label">文档标题</label>
-      <input id="docTitleInput" type="text" placeholder="例如：数据结构期末常考算法笔记" />
-      <label class="field-label">所属分类标签</label>
-      <input id="docCatInput" type="text" value="custom" placeholder="例如：course / backend / infra" />
-      <label class="field-label">Markdown 正文内容</label>
-      <textarea id="docBodyInput" rows="7" placeholder="## 核心考点&#10;在这里粘贴你的笔记、讲义或技术文档..."></textarea>
+      <p class="modal-tip">按 Markdown 标题切分，并重建检索索引。</p>
+      <label class="field-label">标题</label>
+      <input id="docTitleInput" type="text" placeholder="文档标题" />
+      <label class="field-label">分类</label>
+      <input id="docCatInput" type="text" value="custom" placeholder="custom" />
+      <label class="field-label">正文</label>
+      <textarea id="docBodyInput" rows="7" placeholder="粘贴 Markdown 内容…"></textarea>
       <div class="modal-footer">
         <button class="btn btn-ghost" data-close="ingestModal">取消</button>
-        <button id="btnSubmitDoc" class="btn btn-primary">切分并重建双路索引</button>
+        <button id="btnSubmitDoc" class="btn btn-primary">导入并重建索引</button>
       </div>
     </div>
   </div>
 
-  <!-- 弹窗 2：配置阿里云百炼 API Key -->
   <div id="keyModal" class="modal-backdrop hidden">
     <div class="modal">
       <div class="modal-header">
-        <h3>切换推理引擎模式（阿里云百炼 / 离线 Mock）</h3>
+        <h3>模型设置</h3>
         <button class="close-btn" data-close="keyModal">✕</button>
       </div>
-      <p class="modal-tip">
-        填入阿里云百炼（DashScope）<code>sk-...</code> 密钥即可直连真实 <strong>DeepSeek / 通义千问</strong>；留空可随时切回<strong>免费离线 Mock 模式</strong>。密钥仅保存在本地 <code>.env</code>。
-      </p>
-      <label class="field-label">阿里云百炼 API Key (DASHSCOPE_API_KEY)</label>
-      <input id="apiKeyInput" type="password" placeholder="sk-...（留空并点击切回离线 Mock）" />
+      <p class="modal-tip">填入 DashScope Key 使用真实模型；留空使用离线 Mock。</p>
+      <label class="field-label">DashScope API Key</label>
+      <input id="apiKeyInput" type="password" placeholder="sk-...（留空使用 Mock）" />
       <div class="modal-footer">
-        <button id="btnClearKey" class="btn btn-ghost">切回免费离线 Mock</button>
-        <button id="btnSaveKey" class="btn btn-primary">保存并热重载引擎</button>
+        <button id="btnClearKey" class="btn btn-ghost">离线 Mock</button>
+        <button id="btnSaveKey" class="btn btn-primary">保存</button>
       </div>
     </div>
   </div>
+
+  <div id="sessionOverlay" class="session-overlay hidden"></div>
+  <aside id="sessionDrawer" class="session-drawer hidden" aria-label="历史会话">
+    <div class="session-drawer-head">
+      <span class="session-drawer-title">历史会话</span>
+      <button id="btnCloseSessions" class="close-btn" type="button" aria-label="关闭">✕</button>
+    </div>
+    <div id="sessionList" class="session-list"></div>
+    <div class="session-hint">会话保存在本机浏览器，不会跨设备同步。</div>
+  </aside>
 
   <script src="/static/app.js"></script>
 </body>
