@@ -48,20 +48,3 @@ pip install -r requirements.txt
 * `python examples/stage2_rag_demo.py` — 验证 BM25 vs 稠密向量 vs RRF 双路混合检索与跨模态图像检索消融实验
 * `python examples/stage3_agent_demo.py` — 验证 `StateGraph` 四节点有向图流转与幻觉引用核验
 
----
-
-## 零成本部署到公网网站（生成在线 Demo 链接）
-
-仓库已内置标准 `Dockerfile` 与 `render.yaml`，支持一键免费部署至公网：
-
-### 方式 A：Render 一键连接 GitHub 自动部署（最省心）
-1. 打开 [https://dashboard.render.com](https://dashboard.render.com) 并使用你的 GitHub 账号登录；
-2. 点击右上角 **New +** $\rightarrow$ **Blueprint**（或 **Web Service**），选择本仓库 `weic-ai/zsh_agent_try`；
-3. Render 会自动识别仓库内的 `render.yaml` 与 `Dockerfile`（选 **Free** 免费实例）；
-4. （可选）在 Environment Variables 中添加 `DASHSCOPE_API_KEY=你的百炼密钥`（不填也能以离线演示模式完整运行）；
-5. 点击 **Deploy**，等待约 2 分钟即可获得 `https://deepsight-agent-studio.onrender.com` 永久公网网址！
-
-### 方式 B：Hugging Face Spaces 免费部署（2 核 CPU + 16GB 内存）
-1. 登录 [https://huggingface.co/new-space](https://huggingface.co/new-space)，SDK 选择 **Docker**（Blank 模板），点击创建；
-2. 在 Space 的 **Settings $\rightarrow$ Variables and secrets** 中可选添加 Secret `DASHSCOPE_API_KEY`；
-3. 将本仓库推送至该 Space 即可自动构建上线，获得 `https://<用户名>-<空间名>.hf.space` 公网链接。
