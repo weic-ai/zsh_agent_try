@@ -1463,3 +1463,62 @@ html[data-theme="light"] .session-drawer {
 html[data-theme="light"] .upload-item {
   background: #f8fafc;
 }
+
+.chip-keep-btn {
+  border: 1px solid #38bdf8;
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+  border-radius: 6px;
+  padding: 1px 7px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.chip-keep-btn:hover {
+  background: #0284c7;
+  color: #fff;
+}
+
+.chip-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.msg-doc-tags {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.msg-doc-tag {
+  background: rgba(14, 165, 233, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  color: #bae6fd;
+  padding: 4px 10px;
+  border-radius: 8px;
+  font-size: 12.5px;
+}
+
+.doc-file-upload-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+html[data-theme="light"] .chip-keep-btn {
+  color: #0369a1;
+  background: #e0f2fe;
+}
+
+html[data-theme="light"] .msg-doc-tag {
+  color: #0369a1;
+  background: #eff6ff;
+  border-color: #7dd3fc;
+}

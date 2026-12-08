@@ -45,12 +45,12 @@ class ChatTurnItem(BaseModel):
 
 
 class AgentStreamRequest(BaseModel):
-    query: str = Field(..., min_length=1, max_length=2000, description="用户输入消息")
+    query: str = Field(default="", max_length=2000, description="用户输入消息（有附件时允许为空）")
     agent_mode: str = Field(default="auto", pattern="^(auto|chat|research)$")
     retrieval_mode: str = Field(default="hybrid", pattern="^(hybrid|bm25|vector)$")
     max_iterations: int = Field(default=2, ge=1, le=4)
     history: list[ChatTurnItem] = Field(default_factory=list)
-    attachments: list[str] = Field(default_factory=list, max_length=6, description="已上传图片的 file_id 列表")
+    attachments: list[str] = Field(default_factory=list, max_length=6, description="已上传附件的 file_id 列表")
 
 
 class DocumentIngestRequest(BaseModel):
@@ -437,6 +437,37 @@ async def update_uploaded_file(
     return result
 
 
+@app.post("/api/upload/{file_id}/ingest")
+async def toggle_image_ingest(file_id: str, enable: bool = True) -> dict:
+    """将已上传的聊天图片加入或移出知识库索引."""
+    await runtime.ensure_ready()
+    entry = UPLOAD_REGISTRY.get(file_id)
+    if not entry or entry.get("kind") != "image":
+        raise HTTPException(status_code=404, detail="图片附件不存在")
+    _remove_upload_chunks(file_id, entry)
+    img_id = entry.get("chunk_id") or f"IMG-U{file_id[:4].upper()}"
+    if enable:
+        data_uri = entry.get("data_uri", "")
+        desc_resp = await runtime.llm_client.vision_chat(
+            "请用中文详细描述这张图片：主体内容、图中所有可读文字(OCR)、图表/架构含义，200字以内。",
+            [data_uri],
+        )
+        caption = desc_resp.content.strip() or entry.get("filename", img_id)
+        category = entry.get("category", "upload")
+        runtime.custom_chunks.append(
+            DocumentChunk(
+                chunk_id=img_id,
+                doc_id=img_id,
+                title=f"用户上传图片：{entry.get('filename', img_id)}",
+                content=f"【图像资产 | {category}】{caption}",
+                modality="image",
+                metadata={"category": category, "path": entry.get("path", "")},
+            )
+        )
+    await runtime.rebuild_index()
+    return {"ok": True, "ingested": enable, "chunk_id": img_id, "total_chunks": len(runtime.retriever.chunks)}
+
+
 @app.delete("/api/upload/{file_id}")
 async def delete_uploaded_file(file_id: str) -> dict:
     """删除已上传文件：移除知识库切块、删除磁盘原文件并重建索引."""
@@ -634,16 +665,28 @@ async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
     async def _event_gen() -> AsyncIterator[str]:
         tracer = TraceCollector()
         try:
+            raw_q = req.query.strip()
             image_uris = [
                 UPLOAD_REGISTRY[fid]["data_uri"]
                 for fid in req.attachments
                 if fid in UPLOAD_REGISTRY and UPLOAD_REGISTRY[fid].get("data_uri")
             ]
+            doc_entries = [
+                UPLOAD_REGISTRY[fid]
+                for fid in req.attachments
+                if fid in UPLOAD_REGISTRY and UPLOAD_REGISTRY[fid].get("kind") == "document"
+            ]
+
+            if not raw_q and not image_uris and not doc_entries:
+                yield f"data: {json.dumps({'type': 'error', 'message': '请输入消息或添加附件后再发送'}, ensure_ascii=False)}\n\n"
+                return
+
             if image_uris:
                 reason = f"检测到 {len(image_uris)} 张图片附件 -> 多模态视觉模型 ({runtime.llm_client.config.vision_model})"
                 yield f"data: {json.dumps({'type': 'route_decision', 'route': 'chat', 'reason': reason}, ensure_ascii=False)}\n\n"
                 hist = [{"role": h.role, "content": h.content} for h in req.history[-8:]]
-                vresp = await runtime.llm_client.vision_chat(req.query.strip(), image_uris, history=hist, tracer=tracer)
+                vision_prompt = raw_q or "请查看这张图片，识别图中内容与文字并作清晰解读。"
+                vresp = await runtime.llm_client.vision_chat(vision_prompt, image_uris, history=hist, tracer=tracer)
                 done_vision = {
                     "type": "chat_reply",
                     "route": "vision",
@@ -655,11 +698,16 @@ async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
                 yield f"data: {json.dumps(done_vision, ensure_ascii=False)}\n\n"
                 return
 
+            effective_query = raw_q
+            if not effective_query and doc_entries:
+                names = "、".join(e.get("filename", "上传文档") for e in doc_entries)
+                effective_query = f"{names} 核心内容要点"
+
             with tracer.start_span("router:intent_classify", kind="node", requested_mode=req.agent_mode):
                 route, route_reason = IntentRouter.decide_route(
-                    query=req.query,
+                    query=effective_query,
                     retriever=runtime.retriever,
-                    requested_mode=req.agent_mode,
+                    requested_mode="research" if (doc_entries and req.agent_mode == "auto") else req.agent_mode,
                 )
 
             yield f"data: {json.dumps({'type': 'route_decision', 'route': route, 'reason': route_reason}, ensure_ascii=False)}\n\n"
@@ -667,7 +715,7 @@ async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
             if route == "chat":
                 hist_dicts = [{"role": h.role, "content": h.content} for h in req.history]
                 chat_res = await runtime.chat_agent.chat_turn(
-                    user_message=req.query.strip(),
+                    user_message=effective_query,
                     history=hist_dicts,
                     tracer=tracer,
                 )
@@ -686,7 +734,7 @@ async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
             runtime.agent.max_iterations = req.max_iterations
             final_state = None
             async for ev, state in runtime.agent.research_stream(
-                query=req.query.strip(),
+                query=effective_query,
                 retrieval_mode=req.retrieval_mode,
                 tracer=tracer,
             ):

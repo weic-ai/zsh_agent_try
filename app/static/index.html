@@ -182,7 +182,13 @@
       <div id="uploadList" class="upload-list">
         <div class="empty-small">加载中…</div>
       </div>
-      <label class="field-label">导入新文档</label>
+      <div class="doc-file-upload-row">
+        <input id="modalFileInput" type="file" multiple class="hidden"
+          accept=".png,.jpg,.jpeg,.webp,.gif,.bmp,.pdf,.docx,.txt,.md,.markdown,.py,.cpp,.c,.h,.java,.js,.json,.csv,.log" />
+        <button id="btnModalUploadFile" class="btn btn-primary btn-mini" type="button">📁 上传本地文件入库 (PDF / Word / TXT / 图片)</button>
+        <span id="modalUploadHint" class="muted-text">支持多选，直接入库不触发对话</span>
+      </div>
+      <label class="field-label">或粘贴 Markdown 文本入库</label>
       <input id="docTitleInput" type="text" placeholder="文档标题" />
       <label class="field-label">分类</label>
       <input id="docCatInput" type="text" value="custom" placeholder="custom" />

@@ -411,7 +411,7 @@ function renderTrace(trace) {
   }).join("");
 }
 
-function appendUserBubble(text, images = []) {
+function appendUserBubble(text, images = [], docNames = []) {
   const wb = document.getElementById("welcomeBox");
   if (wb) wb.remove();
   const row = document.createElement("div");
@@ -419,17 +419,24 @@ function appendUserBubble(text, images = []) {
   const imgs = images.length
     ? `<div class="msg-images">${images.map((u) => `<img src="${escapeHtml(u)}" />`).join("")}</div>`
     : "";
+  const docs = docNames.length
+    ? `<div class="msg-doc-tags">${docNames.map((n) => `<span class="msg-doc-tag">📄 ${escapeHtml(n)}</span>`).join("")}</div>`
+    : "";
+  const bubble = text
+    ? `<div class="msg-bubble">${escapeHtml(text)}</div>`
+    : "";
   row.innerHTML = `
     <div class="msg-meta">你</div>
     ${imgs}
-    <div class="msg-bubble">${escapeHtml(text)}</div>
+    ${docs}
+    ${bubble}
   `;
   elChatStream.appendChild(row);
   elChatStream.scrollTop = elChatStream.scrollHeight;
 }
 
 // ---------------- 附件上传：点击 / 拖拽 / 粘贴 ----------------
-let pendingAttachments = []; // [{file_id, kind, url, filename}]
+let pendingAttachments = []; // [{file_id, kind, url, filename, ingested}]
 const elAttachBar = document.getElementById("attachBar");
 const elFileInput = document.getElementById("fileInput");
 const elDropZone = document.getElementById("dropZone");
@@ -441,24 +448,48 @@ function renderAttachBar() {
     return;
   }
   elAttachBar.classList.remove("hidden");
-  elAttachBar.innerHTML = pendingAttachments.map((a, i) => `
-    <div class="attach-chip ${a.uploading ? "uploading" : ""}">
-      ${a.kind === "image" && a.url ? `<img src="${escapeHtml(a.url)}" />` : "📄"}
-      <span>${escapeHtml(a.filename)}${a.uploading ? " 上传中..." : a.kind === "image" ? " (将随消息发给视觉模型)" : ` ✓ 已入库 ${a.added_chunks || 0} 块`}</span>
-      <span class="x" data-idx="${i}">✕</span>
-    </div>
-  `).join("");
+  elAttachBar.innerHTML = pendingAttachments.map((a, i) => {
+    if (a.uploading) {
+      return `
+        <div class="attach-chip uploading">
+          ${a.kind === "image" && a.url ? `<img src="${escapeHtml(a.url)}" />` : "📄"}
+          <span>${escapeHtml(a.filename)} 上传中…</span>
+        </div>`;
+    }
+    if (a.kind === "image") {
+      return `
+        <div class="attach-chip">
+          ${a.url ? `<img src="${escapeHtml(a.url)}" />` : "🖼"}
+          <span>${escapeHtml(a.filename)}</span>
+          <label class="chip-opt" title="勾选后该图片也会通过视觉识别存入知识库供后续检索">
+            <input type="checkbox" data-ingest-idx="${i}" ${a.ingested ? "checked" : ""} /> 存入知识库
+          </label>
+          <span class="x" data-remove-idx="${i}" title="取消并删除该图片">✕</span>
+        </div>`;
+    }
+    return `
+      <div class="attach-chip">
+        <span>📄 ${escapeHtml(a.filename)} (已入库 ${a.added_chunks || 0} 块)</span>
+        <button type="button" class="chip-keep-btn" data-keep-idx="${i}" title="保留在知识库中，不发送对话消息">仅入库</button>
+        <span class="x" data-remove-idx="${i}" title="撤销上传并从知识库中删除">✕</span>
+      </div>`;
+  }).join("");
 }
 
 async function uploadFiles(fileList) {
   for (const f of fileList) {
     const isImage = f.type.startsWith("image/");
-    const item = { filename: f.name || "pasted.png", kind: isImage ? "image" : "document", uploading: true, url: isImage ? URL.createObjectURL(f) : "" };
+    const item = {
+      filename: f.name || "pasted.png",
+      kind: isImage ? "image" : "document",
+      uploading: true,
+      ingested: !isImage,
+      url: isImage ? URL.createObjectURL(f) : "",
+    };
     pendingAttachments.push(item);
     renderAttachBar();
     const fd = new FormData();
     fd.append("file", f, item.filename);
-    // 图片默认仅作为对话附件（不入库，更快）；文档默认入库
     fd.append("ingest", isImage ? "false" : "true");
     try {
       const res = await fetch("/api/upload", { method: "POST", body: fd });
@@ -479,13 +510,48 @@ elFileInput.addEventListener("change", () => {
   uploadFiles([...elFileInput.files]);
   elFileInput.value = "";
 });
-elAttachBar.addEventListener("click", (e) => {
-  const idx = e.target.getAttribute("data-idx");
-  if (idx !== null) {
-    pendingAttachments.splice(Number(idx), 1);
+
+elAttachBar.addEventListener("click", async (e) => {
+  const keepIdx = e.target.getAttribute("data-keep-idx");
+  if (keepIdx !== null) {
+    pendingAttachments.splice(Number(keepIdx), 1);
     renderAttachBar();
+    return;
+  }
+  const remIdx = e.target.getAttribute("data-remove-idx");
+  if (remIdx !== null) {
+    const [removed] = pendingAttachments.splice(Number(remIdx), 1);
+    renderAttachBar();
+    if (removed && removed.file_id) {
+      try {
+        await fetch(`/api/upload/${encodeURIComponent(removed.file_id)}`, { method: "DELETE" });
+        await refreshStatus();
+      } catch (_) {}
+    }
   }
 });
+
+elAttachBar.addEventListener("change", async (e) => {
+  const ingIdx = e.target.getAttribute("data-ingest-idx");
+  if (ingIdx !== null) {
+    const item = pendingAttachments[Number(ingIdx)];
+    if (!item || !item.file_id) return;
+    const enable = e.target.checked;
+    e.target.disabled = true;
+    try {
+      const res = await fetch(`/api/upload/${encodeURIComponent(item.file_id)}/ingest?enable=${enable}`, { method: "POST" });
+      if (!res.ok) throw new Error("更新图片入库状态失败");
+      item.ingested = enable;
+      await refreshStatus();
+    } catch (err) {
+      e.target.checked = !enable;
+      alert(err.message);
+    } finally {
+      e.target.disabled = false;
+    }
+  }
+});
+
 elDropZone.addEventListener("dragover", (e) => { e.preventDefault(); elDropZone.classList.add("drag-over"); });
 elDropZone.addEventListener("dragleave", () => elDropZone.classList.remove("drag-over"));
 elDropZone.addEventListener("drop", (e) => {
@@ -518,24 +584,27 @@ function createAssistantPlaceholder() {
 }
 
 async function sendMessage() {
-  let query = elQueryInput.value.trim();
+  const query = elQueryInput.value.trim();
   if (pendingAttachments.some((a) => a.uploading)) {
     alert("附件还在上传中，请稍等");
     return;
   }
   const imageAtts = pendingAttachments.filter((a) => a.kind === "image" && a.file_id);
-  const docAtts = pendingAttachments.filter((a) => a.kind === "document");
-  if (!query && imageAtts.length) query = "请详细描述这张图片的内容，并识别图中的文字。";
-  if (!query && docAtts.length) query = `请总结一下我刚上传的文档《${docAtts[0].filename}》的核心内容`;
-  if (!query) {
+  const docAtts = pendingAttachments.filter((a) => a.kind === "document" && a.file_id);
+  if (!query && !imageAtts.length && !docAtts.length) {
     elQueryInput.focus();
     return;
   }
 
   elQueryInput.value = "";
   resetDagUI();
-  appendUserBubble(query, imageAtts.map((a) => a.url));
-  const attachmentIds = imageAtts.map((a) => a.file_id);
+  appendUserBubble(
+    query,
+    imageAtts.map((a) => a.url),
+    docAtts.map((a) => a.filename)
+  );
+  const attachmentIds = [...imageAtts, ...docAtts].map((a) => a.file_id);
+  const historyUserLabel = query || `[发送附件: ${[...imageAtts, ...docAtts].map((a) => a.filename).join(", ")}]`;
   const forceMode = docAtts.length && currentAgentMode === "auto" ? "research" : currentAgentMode;
   pendingAttachments = [];
   renderAttachBar();
@@ -573,7 +642,7 @@ async function sendMessage() {
         const line = block.trim();
         if (!line.startsWith("data:")) continue;
         const payload = JSON.parse(line.slice(5).trim());
-        handleStreamEvent(payload, query, assistantUI);
+        handleStreamEvent(payload, historyUserLabel, assistantUI);
       }
     }
   } catch (err) {
@@ -824,6 +893,38 @@ document.getElementById("uploadList").addEventListener("click", async (e) => {
   } finally {
     btn.disabled = false;
   }
+});
+
+document.getElementById("btnModalUploadFile").addEventListener("click", () => {
+  document.getElementById("modalFileInput").click();
+});
+
+document.getElementById("modalFileInput").addEventListener("change", async (e) => {
+  const files = [...e.target.files];
+  e.target.value = "";
+  if (!files.length) return;
+  const btn = document.getElementById("btnModalUploadFile");
+  const hint = document.getElementById("modalUploadHint");
+  btn.disabled = true;
+  let okCount = 0;
+  for (const f of files) {
+    hint.textContent = `正在上传并入库: ${f.name} …`;
+    const fd = new FormData();
+    fd.append("file", f, f.name);
+    fd.append("ingest", "true");
+    try {
+      const res = await fetch("/api/upload", { method: "POST", body: fd });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "上传失败");
+      okCount += 1;
+    } catch (err) {
+      alert(`${f.name}: ${err.message}`);
+    }
+  }
+  btn.disabled = false;
+  hint.textContent = okCount ? `✓ 已成功入库 ${okCount} 个文件` : "支持多选，直接入库不触发对话";
+  await loadUploadList();
+  await refreshStatus();
 });
 
 document.getElementById("btnOpenKey").addEventListener("click", () => {
