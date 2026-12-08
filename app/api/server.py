@@ -69,7 +69,8 @@ class DeepSightRuntime:
     def __init__(self) -> None:
         self.chunker = SemanticChunker(chunk_size=260, chunk_overlap=50)
         self.custom_chunks: list[DocumentChunk] = []
-        self.deleted_seed_doc_ids: set[str] = set()
+        # 默认初始为空库（0 文本 · 0 图像），仅在用户手动点击「加载示例」时载入内置示例
+        self.deleted_seed_doc_ids: set[str] = {c.doc_id for c in build_seed_chunks(self.chunker)}
         self.llm_client = AsyncLLMClient()
         self.retriever = HybridMultimodalRetriever(llm_client=self.llm_client, rrf_k=60)
         self.agent = DeepResearchAgent(llm_client=self.llm_client, retriever=self.retriever)
