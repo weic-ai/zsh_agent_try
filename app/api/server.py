@@ -1,0 +1,241 @@
+"""DeepSight Stage 5：FastAPI + SSE 实时流式后端服务.
+
+支持本地一键启动与云端容器化公网部署（Hugging Face Spaces / Render / Docker 通用）。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import uuid
+from pathlib import Path
+from typing import AsyncIterator
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from app.agent.deep_research import DeepResearchAgent
+from app.api.assets import SVG_ASSETS
+from app.core.config import LLMConfig
+from app.core.llm_client import AsyncLLMClient
+from app.core.trace import TraceCollector
+from app.rag.chunker import DocumentChunk, SemanticChunker
+from app.rag.hybrid_retriever import HybridMultimodalRetriever
+from app.rag.knowledge_seed import build_seed_chunks
+
+ROOT_DIR = Path(__file__).resolve().parents[2]
+STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+
+
+class ResearchRequest(BaseModel):
+    query: str = Field(..., min_length=2, max_length=600, description="用户研究问题")
+    retrieval_mode: str = Field(default="hybrid", pattern="^(hybrid|bm25|vector)$")
+    max_iterations: int = Field(default=2, ge=1, le=4)
+
+
+class DocumentIngestRequest(BaseModel):
+    title: str = Field(..., min_length=2, max_length=120)
+    category: str = Field(default="custom", max_length=40)
+    content: str = Field(..., min_length=10, max_length=30000)
+
+
+class ApiKeyUpdateRequest(BaseModel):
+    api_key: str = Field(default="", max_length=256)
+
+
+class DeepSightRuntime:
+    """管理全局检索引擎、自定义文档与状态机实例."""
+
+    def __init__(self) -> None:
+        self.chunker = SemanticChunker(chunk_size=260, chunk_overlap=50)
+        self.custom_chunks: list[DocumentChunk] = []
+        self.llm_client = AsyncLLMClient()
+        self.retriever = HybridMultimodalRetriever(llm_client=self.llm_client, rrf_k=60)
+        self.agent = DeepResearchAgent(llm_client=self.llm_client, retriever=self.retriever)
+        self._initialized = False
+
+    async def ensure_ready(self) -> None:
+        if not self._initialized:
+            await self.rebuild_index()
+            self._initialized = True
+
+    async def rebuild_index(self) -> None:
+        self.llm_client = AsyncLLMClient(LLMConfig.from_env())
+        self.retriever = HybridMultimodalRetriever(llm_client=self.llm_client, rrf_k=60)
+        all_chunks = build_seed_chunks(self.chunker) + self.custom_chunks
+        await self.retriever.index_chunks(all_chunks)
+        self.agent = DeepResearchAgent(llm_client=self.llm_client, retriever=self.retriever)
+        self._initialized = True
+
+
+runtime = DeepSightRuntime()
+app = FastAPI(title="DeepSight Multimodal Deep Research Agent", version="1.0.0")
+
+
+@app.on_event("startup")
+async def _on_startup() -> None:
+    await runtime.ensure_ready()
+
+
+@app.get("/api/status")
+async def get_status() -> dict:
+    await runtime.ensure_ready()
+    cfg = runtime.llm_client.config
+    text_chunks = [c for c in runtime.retriever.chunks if c.modality == "text"]
+    img_chunks = [c for c in runtime.retriever.chunks if c.modality == "image"]
+    return {
+        "provider": cfg.provider,
+        "model": cfg.model,
+        "embedding_model": cfg.embedding_model,
+        "is_live_llm": cfg.provider != "mock",
+        "public_demo_locked": os.getenv("DEEPSIGHT_PUBLIC_DEMO") == "1",
+        "total_chunks": len(runtime.retriever.chunks),
+        "text_chunk_count": len(text_chunks),
+        "image_chunk_count": len(img_chunks),
+        "knowledge_items": [
+            {
+                "chunk_id": c.chunk_id,
+                "doc_id": c.doc_id,
+                "title": c.title,
+                "modality": c.modality,
+                "category": c.metadata.get("category", "general"),
+                "section": c.metadata.get("section", c.title),
+                "path": c.metadata.get("path", ""),
+                "preview": c.content[:140],
+            }
+            for c in runtime.retriever.chunks
+        ],
+    }
+
+
+@app.post("/api/documents")
+async def ingest_document(req: DocumentIngestRequest) -> dict:
+    await runtime.ensure_ready()
+    doc_id = f"USR-{uuid.uuid4().hex[:4].upper()}"
+    new_chunks = runtime.chunker.chunk_document(
+        doc_id=doc_id,
+        title=req.title.strip(),
+        raw_text=req.content.strip(),
+        base_metadata={"category": req.category.strip() or "custom"},
+    )
+    if not new_chunks:
+        raise HTTPException(status_code=400, detail="文档内容为空，无法切分知识块")
+    runtime.custom_chunks.extend(new_chunks)
+    await runtime.rebuild_index()
+    return {
+        "ok": True,
+        "doc_id": doc_id,
+        "added_chunks": len(new_chunks),
+        "total_chunks": len(runtime.retriever.chunks),
+    }
+
+
+@app.post("/api/config/apikey")
+async def update_api_key(req: ApiKeyUpdateRequest) -> dict:
+    if os.getenv("DEEPSIGHT_PUBLIC_DEMO") == "1":
+        raise HTTPException(status_code=403, detail="公网演示环境已锁定服务端密钥修改权限")
+
+    env_path = ROOT_DIR / ".env"
+    cleaned = req.api_key.strip()
+    if not cleaned or cleaned.lower() == "clear":
+        if env_path.exists():
+            env_path.unlink()
+        os.environ.pop("DASHSCOPE_API_KEY", None)
+    else:
+        env_path.write_text(f"DASHSCOPE_API_KEY={cleaned}\n", encoding="utf-8")
+        os.environ["DASHSCOPE_API_KEY"] = cleaned
+
+    await runtime.rebuild_index()
+    cfg = runtime.llm_client.config
+    return {
+        "ok": True,
+        "provider": cfg.provider,
+        "model": cfg.model,
+        "is_live_llm": cfg.provider != "mock",
+    }
+
+
+@app.post("/api/research/stream")
+async def stream_research(req: ResearchRequest) -> StreamingResponse:
+    await runtime.ensure_ready()
+
+    async def _event_gen() -> AsyncIterator[str]:
+        tracer = TraceCollector()
+        runtime.agent.max_iterations = req.max_iterations
+        final_state = None
+        try:
+            async for ev, state in runtime.agent.research_stream(
+                query=req.query.strip(),
+                retrieval_mode=req.retrieval_mode,
+                tracer=tracer,
+            ):
+                final_state = state
+                frame = {
+                    "type": ev.event,
+                    "node": ev.node,
+                    "step_index": ev.step_index,
+                    "duration_ms": ev.duration_ms,
+                    "detail": ev.detail,
+                    "sub_queries": state.sub_queries,
+                    "critic_notes": state.critic_notes,
+                    "text_evidences": sorted(
+                        state.text_evidences.values(), key=lambda x: x["score"], reverse=True
+                    ),
+                    "image_evidences": sorted(
+                        state.image_evidences.values(), key=lambda x: x["score"], reverse=True
+                    ),
+                }
+                yield f"data: {json.dumps(frame, ensure_ascii=False)}\n\n"
+
+            if final_state is not None:
+                done_payload = {
+                    "type": "final_report",
+                    "report_markdown": final_state.report_markdown,
+                    "verified_citations": final_state.verified_citations,
+                    "hallucinated_citations": final_state.hallucinated_citations,
+                    "sub_queries": final_state.sub_queries,
+                    "executed_queries": final_state.executed_queries,
+                    "critic_notes": final_state.critic_notes,
+                    "text_evidences": sorted(
+                        final_state.text_evidences.values(), key=lambda x: x["score"], reverse=True
+                    ),
+                    "image_evidences": sorted(
+                        final_state.image_evidences.values(), key=lambda x: x["score"], reverse=True
+                    ),
+                    "trace": tracer.summary(),
+                }
+                yield f"data: {json.dumps(done_payload, ensure_ascii=False)}\n\n"
+        except Exception as exc:
+            err_payload = {"type": "error", "message": f"{type(exc).__name__}: {exc}"}
+            yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        _event_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/assets/{asset_name}")
+async def serve_diagram_asset(asset_name: str) -> Response:
+    stem = Path(asset_name).stem
+    alias_map = {
+        "rag_rrf_pipeline": "hybrid_rag_rrf",
+        "clip_embedding_space": "hybrid_rag_rrf",
+    }
+    key = alias_map.get(stem, stem)
+    svg = SVG_ASSETS.get(key)
+    if svg is None:
+        raise HTTPException(status_code=404, detail="Asset not found")
+    return Response(content=svg, media_type="image/svg+xml")
+
+
+if STATIC_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/")
+async def serve_index() -> FileResponse:
+    return FileResponse(str(STATIC_DIR / "index.html"))

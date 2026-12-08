@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DeepSight Studio — 多模态深度研究与混合 RAG 状态机工作台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">DS</div>
+      <div>
+        <div class="brand-title">DeepSight Studio <span class="version-tag">v1.0</span></div>
+        <div class="brand-sub">StateGraph 有向图状态机 · BM25 + 1024维向量 RRF 双路检索 · 强制引用防幻觉</div>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <div id="engineBadge" class="status-pill">正在连接引擎...</div>
+      <div id="kbBadge" class="kb-pill">知识库 -- 块</div>
+      <button id="btnOpenIngest" class="btn btn-ghost">+ 导入文档入库</button>
+      <button id="btnOpenKey" class="btn btn-ghost">API 密钥模式</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- 左栏：提问面板 + 状态机动画流 + 研究报告 -->
+    <section class="main-col">
+      <div class="card composer-card">
+        <div class="card-header">
+          <span class="card-title">研究课题输入</span>
+          <div class="mode-group">
+            <label for="retrievalMode">检索策略消融切换：</label>
+            <select id="retrievalMode">
+              <option value="hybrid" selected>Hybrid 双路 RRF 融合 (BM25 + Vector)</option>
+              <option value="bm25">仅 Okapi BM25 稀疏检索</option>
+              <option value="vector">仅稠密向量语义检索</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="preset-row">
+          <span class="preset-label">一键实测样例：</span>
+          <button class="chip" data-q="线上报 ERR-HNSW-4029 怎么处理？同时如何防止 Agent 状态机死循环把 Token 烧光？">
+            故障码 + 防死循环复合多跳提问
+          </button>
+          <button class="chip" data-q="为什么混合检索要用 RRF (k=60) 倒数秩融合，而不直接把 BM25 和向量分数相加？">
+            RRF 跨量纲融合原理
+          </button>
+          <button class="chip" data-q="HNSW 图索引参数 efSearch 如何调优高维检索召回率？并展示分层拓扑图">
+            HNSW 调优 + 跨模态搜架构图
+          </button>
+        </div>
+
+        <div class="input-row">
+          <textarea id="queryInput" rows="2" placeholder="输入复杂技术问题、报错码或架构调研课题（按 Enter 发送，Shift+Enter 换行）..."></textarea>
+          <button id="btnRun" class="btn btn-primary">开始深度研究</button>
+        </div>
+      </div>
+
+      <!-- 有向图状态机实时节点可视化 -->
+      <div class="card graph-card">
+        <div class="card-header">
+          <span class="card-title">StateGraph 有向图状态机实时流转</span>
+          <span id="graphStatusText" class="muted-text">就绪 · 等待任务触发</span>
+        </div>
+        <div class="dag-row">
+          <div class="dag-node" id="node-planner">
+            <div class="node-head">
+              <span class="node-step">01</span>
+              <span class="node-name">Planner</span>
+              <span class="node-time" id="time-planner">--</span>
+            </div>
+            <div class="node-desc">复杂问题正交拆解</div>
+          </div>
+          <div class="dag-arrow">→</div>
+          <div class="dag-node" id="node-executor">
+            <div class="node-head">
+              <span class="node-step">02</span>
+              <span class="node-name">Executor</span>
+              <span class="node-time" id="time-executor">--</span>
+            </div>
+            <div class="node-desc">指纹去重 + 并发双路召回</div>
+          </div>
+          <div class="dag-arrow">⇄</div>
+          <div class="dag-node" id="node-critic">
+            <div class="node-head">
+              <span class="node-step">03</span>
+              <span class="node-name">Critic</span>
+              <span class="node-time" id="time-critic">--</span>
+            </div>
+            <div class="node-desc">证据充分性与防死循环</div>
+          </div>
+          <div class="dag-arrow">→</div>
+          <div class="dag-node" id="node-reporter">
+            <div class="node-head">
+              <span class="node-step">04</span>
+              <span class="node-name">Reporter</span>
+              <span class="node-time" id="time-reporter">--</span>
+            </div>
+            <div class="node-desc">溯源合成 + 幻觉引用拦截</div>
+          </div>
+        </div>
+
+        <div id="subQueryBox" class="subquery-box hidden"></div>
+      </div>
+
+      <!-- 研究报告输出面板 -->
+      <div class="card report-card">
+        <div class="card-header">
+          <span class="card-title">深度研究溯源报告</span>
+          <div id="verifyBadges" class="verify-badges"></div>
+        </div>
+        <div id="reportContainer" class="report-body empty-hint">
+          点击上方「一键实测样例」或输入任意技术问题，即可实时观察 Agent 拆解子问题、BM25+向量双路融合检索、Critic 核验与溯源报告合成全流程。
+        </div>
+      </div>
+    </section>
+
+    <!-- 右栏：多模态图表证据 + RRF 双路排名卡片 + 全链路 Tracing -->
+    <aside class="side-col">
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">多模态视觉与架构图资产召回</span>
+          <span id="imgCountBadge" class="count-tag">0</span>
+        </div>
+        <div id="imageEvidenceList" class="evidence-list empty-small">
+          检索命中的架构图或工业视觉样本将在此处实时渲染
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">双路混合检索证据池 (点击报告角标定位)</span>
+          <span id="docCountBadge" class="count-tag">0</span>
+        </div>
+        <div id="textEvidenceList" class="evidence-list empty-small">
+          展示每个分块的标题面包屑、RRF 融合得分、BM25 排名与向量排名
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">全链路可观测性 Tracing 瀑布流</span>
+          <span id="traceSummaryTag" class="muted-text">--</span>
+        </div>
+        <div id="traceList" class="trace-list empty-small">
+          记录每次节点流转、向量化与大模型推理的精确耗时和 Token 账单
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- 弹窗 1：导入自定义 Markdown 文档入库 -->
+  <div id="ingestModal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>导入自定义 Markdown 文档入库</h3>
+        <button class="close-btn" data-close="ingestModal">✕</button>
+      </div>
+      <p class="modal-tip">
+        系统将使用 <code>SemanticChunker</code> 自动识别 <code># / ##</code> 标题层级，为每个切片注入章节面包屑并实时重建 BM25 与稠密向量双索引。
+      </p>
+      <label class="field-label">文档标题</label>
+      <input id="docTitleInput" type="text" placeholder="例如：Redis 缓存雪崩与分布式锁排查手册" />
+      <label class="field-label">所属分类标签</label>
+      <input id="docCatInput" type="text" value="custom" placeholder="例如：backend / infra / agent" />
+      <label class="field-label">Markdown 正文内容</label>
+      <textarea id="docBodyInput" rows="7" placeholder="## 核心故障现象&#10;当高并发热点 Key 集中过期时...&#10;&#10;## 生产级解决方案&#10;采用随机 TTL 抖动 + 互斥锁重建..."></textarea>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" data-close="ingestModal">取消</button>
+        <button id="btnSubmitDoc" class="btn btn-primary">切分并重建双路索引</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗 2：配置阿里云百炼 API Key -->
+  <div id="keyModal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>切换推理引擎模式（阿里云百炼 / 离线 Mock）</h3>
+        <button class="close-btn" data-close="keyModal">✕</button>
+      </div>
+      <p class="modal-tip">
+        填入阿里云百炼（DashScope）<code>sk-...</code> 密钥即可直连真实 <strong>DeepSeek / 通义千问</strong> 推理与 1024 维向量模型；留空保存可随时切回<strong>免费离线高仿真 Mock 模式</strong>。密钥仅保存在本地 <code>.env</code>（已加入 <code>.gitignore</code>）。
+      </p>
+      <label class="field-label">阿里云百炼 API Key (DASHSCOPE_API_KEY)</label>
+      <input id="apiKeyInput" type="password" placeholder="sk-...（留空并点击切回离线 Mock）" />
+      <div class="modal-footer">
+        <button id="btnClearKey" class="btn btn-ghost">切回免费离线 Mock</button>
+        <button id="btnSaveKey" class="btn btn-primary">保存并热重载引擎</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

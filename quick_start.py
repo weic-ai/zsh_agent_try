@@ -41,15 +41,16 @@ def print_banner(cfg: LLMConfig) -> None:
         else "本地免费离线仿真 (Mock 模式，无需 API Key)"
     )
     print("\n" + "=" * 68)
-    print("   DeepSight 多模态深度研究 Agent — 本地快捷启动台 (Stage 1 ~ 2)")
+    print("   DeepSight 多模态深度研究 Agent — 本地快捷启动台 (Stage 1 ~ 5)")
     print("=" * 68)
     print(f"  项目目录 : {ROOT_DIR}")
     print(f"  当前引擎 : {mode_str}")
     print("-" * 68)
     print("  [1] 一键运行 Stage 1 演示 (工具反射 + 参数容错自愈 + 并发调用追踪)")
     print("  [2] 一键运行 Stage 2 演示 (BM25 + 向量 + RRF 混合检索对比实验)")
-    print("  [3] 亲自提问测试 (输入任意问题，实时检索图文知识库并生成溯源回答)")
-    print("  [4] 配置/切换阿里云百炼 API Key (写入本地 .env，不会上传 GitHub)")
+    print("  [3] 一键运行 Stage 3&4 演示 (StateGraph 四节点状态机 + 幻觉引用核验)")
+    print("  [4] 启动可视化 Web 网站前端 (自动在浏览器打开 http://127.0.0.1:8000)")
+    print("  [5] 配置/切换阿里云百炼 API Key (写入本地 .env，不会上传 GitHub)")
     print("  [0] 退出启动台")
     print("=" * 68)
 
@@ -160,13 +161,13 @@ def configure_api_key() -> None:
 
 
 async def main_loop() -> None:
-    from examples import stage1_demo, stage2_rag_demo
+    from examples import stage1_demo, stage2_rag_demo, stage3_agent_demo
 
     while True:
         cfg = LLMConfig.from_env()
         print_banner(cfg)
         try:
-            choice = input("请输入功能编号 [0-4] 并回车 > ").strip()
+            choice = input("请输入功能编号 [0-5] 并回车 > ").strip()
         except EOFError:
             print("\n已退出启动台。")
             break
@@ -178,14 +179,19 @@ async def main_loop() -> None:
             print("\n>>> 正在运行 Stage 2 演示...\n")
             await stage2_rag_demo.main()
         elif choice == "3":
-            await interactive_playground()
+            print("\n>>> 正在运行 Stage 3 & 4 状态机深度研究演示...\n")
+            await stage3_agent_demo.main()
         elif choice == "4":
+            import subprocess
+            subprocess.run([sys.executable, str(ROOT_DIR / "launch_web.py")], check=False)
+            break
+        elif choice == "5":
             configure_api_key()
         elif choice in {"0", "q", "quit", "exit"}:
-            print("\n再见！随时双击 一键启动_DeepSight.bat 回来。")
+            print("\n再见！随时双击 一键启动网页版_DeepSight.bat 或 一键启动_DeepSight.bat 回来。")
             break
         else:
-            print("\n[提示] 请输入 0 ~ 4 之间的数字编号。")
+            print("\n[提示] 请输入 0 ~ 5 之间的数字编号。")
 
 
 if __name__ == "__main__":

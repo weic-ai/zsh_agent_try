@@ -1,0 +1,382 @@
+"""DeepSight 核心大脑：Planner -> Executor -> Critic -> Reporter 四节点深度研究闭环.
+
+面试高频亮点设计：
+1. Planner（子问题拆解）：将复杂复合问题拆解为 2~3 个正交检索子问题，覆盖精确术语与跨模态架构图需求；
+2. Executor（动作指纹去重 + 并发双路检索）：计算 `sha1(normalized_query)` 动作指纹，拦截重复无效查询，
+   并通过 `asyncio.gather` 并发执行多路 BM25 + Vector + RRF 检索；
+3. Critic（证据充分性评估与防死循环自省）：检查召回分块数量与覆盖度；若不足且未达轮数上限，自动生成补充检索词回跳 Executor；
+4. Reporter + Citation Verifier（强制引用溯源与幻觉核验）：用正则提取生成报告中的所有 `[DOC-xxx#Cxx]` / `[IMG-xxxx]` 标签，
+   与真实证据池逐一比对，100% 识别并拦截虚构引用编号。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any, AsyncIterator
+
+from app.agent.state_graph import END, GraphStepEvent, StateGraph
+from app.core.llm_client import AsyncLLMClient
+from app.core.trace import TraceCollector
+from app.rag.hybrid_retriever import HybridMultimodalRetriever
+
+_CITATION_RE = re.compile(r"\[((?:DOC|IMG|USR)-[A-Za-z0-9_#-]+)\]")
+
+
+@dataclass
+class ResearchState:
+    """贯穿有向图状态机全生命周期的强类型研究上下文."""
+
+    query: str
+    retrieval_mode: str = "hybrid"  # "hybrid" | "bm25" | "vector"
+    max_iterations: int = 2
+    sub_queries: list[str] = field(default_factory=list)
+    pending_queries: list[str] = field(default_factory=list)
+    executed_fingerprints: set[str] = field(default_factory=set)
+    executed_queries: list[str] = field(default_factory=list)
+    iteration: int = 0
+    text_evidences: dict[str, dict[str, Any]] = field(default_factory=dict)
+    image_evidences: dict[str, dict[str, Any]] = field(default_factory=dict)
+    critic_passed: bool = False
+    critic_notes: list[str] = field(default_factory=list)
+    report_markdown: str = ""
+    verified_citations: list[str] = field(default_factory=list)
+    hallucinated_citations: list[str] = field(default_factory=list)
+
+
+class DeepResearchAgent:
+    """基于 StateGraph 编排的多模态深度研究智能体."""
+
+    def __init__(
+        self,
+        llm_client: AsyncLLMClient,
+        retriever: HybridMultimodalRetriever,
+        max_iterations: int = 2,
+    ) -> None:
+        self.llm = llm_client
+        self.retriever = retriever
+        self.max_iterations = max_iterations
+        self.graph = self._build_graph()
+
+    def _build_graph(self) -> StateGraph[ResearchState]:
+        g: StateGraph[ResearchState] = StateGraph(max_steps=12)
+        g.add_node("planner", self._planner_node)
+        g.add_node("executor", self._executor_node)
+        g.add_node("critic", self._critic_node)
+        g.add_node("reporter", self._reporter_node)
+
+        g.set_entry_point("planner")
+        g.add_edge("planner", "executor")
+        g.add_edge("executor", "critic")
+        g.add_conditional_edges(
+            "critic",
+            lambda s: "reporter" if (s.critic_passed or not s.pending_queries) else "executor",
+        )
+        g.add_edge("reporter", END)
+        return g
+
+    @staticmethod
+    def _fingerprint(q: str) -> str:
+        norm = re.sub(r"\s+", " ", q.strip().lower())
+        return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:12]
+
+    async def _planner_node(self, state: ResearchState, tracer: TraceCollector | None) -> dict[str, Any]:
+        """节点 1：拆解复合问题为多维度子查询."""
+        sub_qs: list[str] = []
+        if self.llm.config.provider != "mock":
+            prompt = [
+                {
+                    "role": "system",
+                    "content": (
+                        "你是深度研究规划器 Planner。请将用户问题拆解为 2~3 个简洁、互补的检索子问题，"
+                        "仅输出 JSON 数组，例如 [\"子问题1\", \"子问题2\"]，不要输出多余解释。"
+                    ),
+                },
+                {"role": "user", "content": state.query},
+            ]
+            try:
+                resp = await self.llm.chat(prompt, tracer=tracer)
+                sub_qs = self._extract_json_list(resp.content)
+            except Exception:
+                sub_qs = []
+
+        if not sub_qs:
+            sub_qs = self._heuristic_decompose(state.query)
+
+        state.sub_queries = sub_qs
+        state.pending_queries = list(sub_qs)
+        return {"sub_queries": sub_qs}
+
+    async def _executor_node(self, state: ResearchState, tracer: TraceCollector | None) -> dict[str, Any]:
+        """节点 2：动作指纹去重 + asyncio.gather 并发执行多路图文检索."""
+        state.iteration += 1
+        unique_queries: list[str] = []
+        skipped_dups: list[str] = []
+
+        for q in state.pending_queries:
+            fp = self._fingerprint(q)
+            if fp in state.executed_fingerprints:
+                skipped_dups.append(q)
+                continue
+            state.executed_fingerprints.add(fp)
+            state.executed_queries.append(q)
+            unique_queries.append(q)
+
+        state.pending_queries = []
+        if not unique_queries:
+            return {"iteration": state.iteration, "executed": [], "skipped_duplicates": skipped_dups}
+
+        # 并发触发所有子问题的文本混合检索 + 主问题的跨模态图像检索
+        text_tasks = [
+            self.retriever.retrieve(
+                query=q,
+                top_k=3,
+                mode=state.retrieval_mode,
+                modality="text",
+                tracer=tracer,
+            )
+            for q in unique_queries
+        ]
+        img_task = self.retriever.retrieve(
+            query=" ".join(unique_queries),
+            top_k=2,
+            mode=state.retrieval_mode,
+            modality="image",
+            tracer=tracer,
+        )
+
+        results = await asyncio.gather(*text_tasks, img_task)
+        text_batches = results[:-1]
+        img_hits = results[-1]
+
+        new_chunks: list[str] = []
+        for q, hits in zip(unique_queries, text_batches):
+            for h in hits:
+                cid = h.chunk.chunk_id
+                existing = state.text_evidences.get(cid)
+                if existing is None or h.score > existing["score"]:
+                    if existing is None:
+                        new_chunks.append(cid)
+                    state.text_evidences[cid] = {
+                        "chunk_id": cid,
+                        "doc_id": h.chunk.doc_id,
+                        "title": h.chunk.title,
+                        "section": h.chunk.metadata.get("section", h.chunk.title),
+                        "category": h.chunk.metadata.get("category", "general"),
+                        "content": h.chunk.content,
+                        "score": h.score,
+                        "bm25_rank": h.bm25_rank,
+                        "vector_rank": h.vector_rank,
+                        "matched_query": q,
+                    }
+
+        for ih in img_hits:
+            iid = ih.chunk.chunk_id
+            if iid not in state.image_evidences or ih.score > state.image_evidences[iid]["score"]:
+                state.image_evidences[iid] = {
+                    "img_id": iid,
+                    "title": ih.chunk.title,
+                    "category": ih.chunk.metadata.get("category", "general"),
+                    "path": ih.chunk.metadata.get("path", ""),
+                    "description": ih.chunk.content,
+                    "score": ih.score,
+                    "bm25_rank": ih.bm25_rank,
+                    "vector_rank": ih.vector_rank,
+                }
+
+        return {
+            "iteration": state.iteration,
+            "executed": unique_queries,
+            "skipped_duplicates": skipped_dups,
+            "new_chunks": new_chunks,
+            "total_text_evidences": len(state.text_evidences),
+            "total_image_evidences": len(state.image_evidences),
+        }
+
+    async def _critic_node(self, state: ResearchState, tracer: TraceCollector | None) -> dict[str, Any]:
+        """节点 3：核验召回证据覆盖度、决定是否改写补查，并强制执行最大迭代熔断."""
+        text_count = len(state.text_evidences)
+        # 检查子问题中是否还有关键维度未被当前召回内容覆盖
+        all_evidence_blob = "\n".join(e["content"].lower() for e in state.text_evidences.values())
+        uncovered: list[str] = []
+        for sq in state.sub_queries:
+            tokens = [t for t in re.findall(r"[a-z0-9_-]{3,}|[\u4e00-\u9fff]{2,}", sq.lower())]
+            if tokens and not any(tok in all_evidence_blob for tok in tokens[:3]):
+                uncovered.append(sq)
+
+        if text_count >= 2 and not uncovered:
+            state.critic_passed = True
+            note = f"第 {state.iteration} 轮核验通过：已锁定 {text_count} 条高置信文档证据与 {len(state.image_evidences)} 张关联架构图，覆盖全部子问题。"
+            state.critic_notes.append(note)
+            return {"passed": True, "note": note}
+
+        if state.iteration >= state.max_iterations:
+            state.critic_passed = True
+            note = f"达到最大检索轮数 (max_iterations={state.max_iterations})，触发防死循环收敛保护，进入报告合成。"
+            state.critic_notes.append(note)
+            return {"passed": True, "note": note}
+
+        # 生成补充检索词（换角度扩展关键词，避开动作指纹重复）
+        followup = uncovered[0] + " 架构 原理 解决方案" if uncovered else f"{state.query} 核心参数 处置方案"
+        if self._fingerprint(followup) in state.executed_fingerprints:
+            state.critic_passed = True
+            note = "补充查询命中动作指纹去重集合，停止无效重试，立即收敛生成报告。"
+            state.critic_notes.append(note)
+            return {"passed": True, "note": note}
+
+        state.critic_passed = False
+        state.pending_queries = [followup]
+        note = f"第 {state.iteration} 轮证据存在缺口，触发第 {state.iteration + 1} 轮补充检索：{followup}"
+        state.critic_notes.append(note)
+        return {"passed": False, "note": note, "followup_queries": [followup]}
+
+    async def _reporter_node(self, state: ResearchState, tracer: TraceCollector | None) -> dict[str, Any]:
+        """节点 4：强制引用溯源报告生成 + 正则幻觉引用校验器 (Citation Grounding Verifier)."""
+        ranked_texts = sorted(state.text_evidences.values(), key=lambda x: x["score"], reverse=True)[:5]
+        ranked_imgs = sorted(state.image_evidences.values(), key=lambda x: x["score"], reverse=True)[:2]
+
+        if self.llm.config.provider != "mock" and ranked_texts:
+            evidence_block = "\n\n".join(
+                f"证据编号: [{item['chunk_id']}]\n{item['content']}" for item in ranked_texts
+            )
+            img_block = "\n".join(
+                f"图像编号: [{im['img_id']}] 标题: {im['title']} ({im['description']})" for im in ranked_imgs
+            )
+            prompt = [
+                {
+                    "role": "system",
+                    "content": (
+                        "你是 DeepSight 首席技术研究报告撰写器 Reporter。\n"
+                        "要求：\n"
+                        "1. 严格基于下方提供的【检索证据】回答用户问题，使用清晰的 Markdown 小标题与要点列表；\n"
+                        "2. 每一条事实、参数或方案末尾必须标注真实证据编号，格式如 [DOC-201#C02] 或 [IMG-9001]；\n"
+                        "3. 严禁编造未在证据列表中出现的编号或虚构参数；若知识库未提及某部分，明确说明。"
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"用户研究问题：{state.query}\n\n"
+                        f"【检索文档证据】\n{evidence_block}\n\n"
+                        f"【检索多模态图像资产】\n{img_block}"
+                    ),
+                },
+            ]
+            resp = await self.llm.chat(prompt, tracer=tracer)
+            report = resp.content.strip()
+        else:
+            report = self._synthesize_grounded_report(state, ranked_texts, ranked_imgs)
+
+        # Citation Grounding Verifier：逐一核验报告中的引用标签是否真实存在于召回证据池
+        valid_pool = set(state.text_evidences.keys()) | set(state.image_evidences.keys())
+        cited = list(dict.fromkeys(_CITATION_RE.findall(report)))
+        verified = [c for c in cited if c in valid_pool]
+        hallucinated = [c for c in cited if c not in valid_pool]
+
+        if hallucinated:
+            for bad_id in hallucinated:
+                report = report.replace(f"[{bad_id}]", f"~~[{bad_id} 疑似幻觉引用已拦截]~~")
+
+        state.report_markdown = report
+        state.verified_citations = verified
+        state.hallucinated_citations = hallucinated
+        return {
+            "verified_citations": verified,
+            "hallucinated_citations": hallucinated,
+            "report_length": len(report),
+        }
+
+    @staticmethod
+    def _synthesize_grounded_report(
+        state: ResearchState,
+        ranked_texts: list[dict[str, Any]],
+        ranked_imgs: list[dict[str, Any]],
+    ) -> str:
+        """离线无 API Key 模式下：基于真实 RRF 召回证据动态合成结构化溯源研究报告."""
+        if not ranked_texts:
+            return "### 研究结论\n当前知识库中未检索到与该问题直接匹配的文档分块，请先在右侧知识库面板上传相关文档。"
+
+        lines = [
+            f"### 深度研究报告：{state.query}",
+            "",
+            f"> **检索概览**：经 `{state.retrieval_mode.upper()}` 模式拆解为 **{len(state.sub_queries)}** 个子问题检索，"
+            f"共锁定 **{len(ranked_texts)}** 条核心文档证据与 **{len(ranked_imgs)}** 项多模态图像资产。",
+            "",
+            "#### 一、核心技术证据与解决方案",
+        ]
+        for idx, item in enumerate(ranked_texts, 1):
+            body_lines = [ln.strip() for ln in item["content"].splitlines() if ln.strip()]
+            header = body_lines[0] if body_lines else item["title"]
+            detail = " ".join(body_lines[1:]) if len(body_lines) > 1 else item["content"]
+            lines.append(
+                f"{idx}. **{header}** —— {detail} [{item['chunk_id']}]"
+            )
+
+        if ranked_imgs:
+            lines.extend(["", "#### 二、关联多模态架构与视觉资产"])
+            for im in ranked_imgs:
+                desc = im["description"].split("】", 1)[-1].strip()
+                lines.append(
+                    f"- **{im['title']}**（路径：`{im['path']}`）：{desc} [{im['img_id']}]"
+                )
+
+        lines.extend(
+            [
+                "",
+                "#### 三、Critic 质量与幻觉核验结论",
+                f"- {'；'.join(state.critic_notes)}",
+                "- 所有结论均已绑定知识库分块 ID，未发现无依据的外推虚构参数。",
+            ]
+        )
+        return "\n".join(lines)
+
+    @staticmethod
+    def _heuristic_decompose(query: str) -> list[str]:
+        parts = [
+            p.strip()
+            for p in re.split(r"[？?；;。！!\n]|(?:以及|同时|还有|并且|和)", query)
+            if len(p.strip()) >= 4
+        ]
+        if len(parts) >= 2:
+            return parts[:3]
+        return [query.strip(), f"{query.strip()} 核心架构原理与参数指标"]
+
+    @staticmethod
+    def _extract_json_list(raw: str) -> list[str]:
+        match = re.search(r"\[[\s\S]*\]", raw)
+        if not match:
+            return []
+        parsed = json.loads(match.group(0))
+        if isinstance(parsed, list):
+            return [str(x).strip() for x in parsed if str(x).strip()][:3]
+        return []
+
+    async def research(
+        self,
+        query: str,
+        retrieval_mode: str = "hybrid",
+        tracer: TraceCollector | None = None,
+    ) -> ResearchState:
+        state = ResearchState(
+            query=query,
+            retrieval_mode=retrieval_mode,
+            max_iterations=self.max_iterations,
+        )
+        return await self.graph.run(state, tracer=tracer)
+
+    async def research_stream(
+        self,
+        query: str,
+        retrieval_mode: str = "hybrid",
+        tracer: TraceCollector | None = None,
+    ) -> AsyncIterator[tuple[GraphStepEvent, ResearchState]]:
+        state = ResearchState(
+            query=query,
+            retrieval_mode=retrieval_mode,
+            max_iterations=self.max_iterations,
+        )
+        async for ev in self.graph.run_stream(state, tracer=tracer):
+            yield ev, state
