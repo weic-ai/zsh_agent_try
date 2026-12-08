@@ -288,6 +288,8 @@ data/                       # 知识库与上传文件
 | GET | `/api/status` | 引擎状态、知识库块数、模型模式 |
 | POST | `/api/documents` | 导入 Markdown，切分并重建索引 |
 | POST | `/api/upload` | 上传图片 / PDF / Word / 文本 |
+| PUT | `/api/upload/{file_id}` | 替换已上传文件内容并重建索引 |
+| DELETE | `/api/upload/{file_id}` | 删除上传文件及其知识库切块 |
 | POST | `/api/config/apikey` | 热更新 API Key，`clear` 切回 Mock |
 | POST | `/api/agent/stream` | SSE：自动路由对话或研究 |
 | POST | `/api/research/stream` | SSE：强制走深度研究 |

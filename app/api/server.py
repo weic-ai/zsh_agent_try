@@ -32,7 +32,7 @@ STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 UPLOAD_DIR = ROOT_DIR / "data" / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
-# file_id -> {"filename", "kind", "path", "data_uri"(图片)}
+# file_id -> {"filename", "kind", "path", "data_uri"(图片), "doc_id", "chunk_id"(图片)}
 UPLOAD_REGISTRY: dict[str, dict] = {}
 
 
@@ -88,6 +88,34 @@ class DeepSightRuntime:
 
 
 runtime = DeepSightRuntime()
+
+
+def _remove_upload_chunks(file_id: str, entry: dict) -> int:
+    """移除某个上传文件在全局索引中的切块，返回移除数量."""
+    doc_id = entry.get("doc_id") or f"USR-{file_id[:4].upper()}"
+    chunk_id = entry.get("chunk_id") or f"IMG-U{file_id[:4].upper()}"
+    before = len(runtime.custom_chunks)
+    runtime.custom_chunks = [
+        c for c in runtime.custom_chunks if c.doc_id != doc_id and c.chunk_id != chunk_id
+    ]
+    return before - len(runtime.custom_chunks)
+
+
+def _delete_upload_file(entry: dict) -> None:
+    """删除上传目录中的原始文件；路径越界或磁盘异常时静默跳过."""
+    public_path = entry.get("path", "")
+    if not public_path.startswith("/uploads/"):
+        return
+    target = (UPLOAD_DIR / public_path[len("/uploads/"):]).resolve()
+    if UPLOAD_DIR.resolve() not in target.parents:
+        return
+    try:
+        if target.is_file():
+            target.unlink()
+    except OSError:
+        pass
+
+
 app = FastAPI(title="DeepSight Multimodal Conversational & Deep Research Agent", version="1.2.0")
 
 
@@ -177,14 +205,21 @@ async def upload_file(
 
     if kind == "image":
         data_uri = image_to_data_uri(data, filename)
-        UPLOAD_REGISTRY[file_id] = {"filename": filename, "kind": kind, "path": public_path, "data_uri": data_uri}
+        img_id = f"IMG-U{file_id[:4].upper()}"
+        UPLOAD_REGISTRY[file_id] = {
+            "filename": filename,
+            "kind": kind,
+            "path": public_path,
+            "data_uri": data_uri,
+            "doc_id": img_id,
+            "chunk_id": img_id,
+        }
         if ingest:
             desc_resp = await runtime.llm_client.vision_chat(
                 "请用中文详细描述这张图片：主体内容、图中所有可读文字(OCR)、图表/架构含义，200字以内。",
                 [data_uri],
             )
             caption = desc_resp.content.strip() or filename
-            img_id = f"IMG-U{file_id[:4].upper()}"
             runtime.custom_chunks.append(
                 DocumentChunk(
                     chunk_id=img_id,
@@ -205,8 +240,8 @@ async def upload_file(
         raise HTTPException(status_code=400, detail=f"文件解析失败: {exc}") from exc
     if len(text) < 5:
         raise HTTPException(status_code=400, detail="未能从文件中抽取到有效文字（扫描版 PDF 请转为图片上传）")
-    UPLOAD_REGISTRY[file_id] = {"filename": filename, "kind": kind, "path": public_path}
     doc_id = f"USR-{file_id[:4].upper()}"
+    UPLOAD_REGISTRY[file_id] = {"filename": filename, "kind": kind, "path": public_path, "doc_id": doc_id}
     new_chunks = runtime.chunker.chunk_document(
         doc_id=doc_id,
         title=Path(filename).stem,
@@ -217,6 +252,123 @@ async def upload_file(
     await runtime.rebuild_index()
     result.update({"doc_id": doc_id, "added_chunks": len(new_chunks), "chars": len(text), "total_chunks": len(runtime.retriever.chunks)})
     return result
+
+
+@app.put("/api/upload/{file_id}")
+async def update_uploaded_file(
+    file_id: str,
+    file: UploadFile = File(...),
+    ingest: bool = Form(default=True),
+    category: str = Form(default="upload"),
+) -> dict:
+    """替换已上传文件的内容（file_id 不变）：重新解析、切分并重建索引.
+
+    新文件校验或解析失败时，旧文件与旧切块保持不变。
+    """
+    await runtime.ensure_ready()
+    entry = UPLOAD_REGISTRY.get(file_id)
+    if not entry:
+        raise HTTPException(status_code=404, detail="文件不存在或服务重启后已失效")
+
+    filename = Path(file.filename or entry.get("filename") or "upload.bin").name
+    ext = Path(filename).suffix.lower()
+    if ext not in SUPPORTED_EXTS:
+        raise HTTPException(status_code=400, detail=f"不支持的文件类型 {ext}，支持: {', '.join(sorted(SUPPORTED_EXTS))}")
+    data = await file.read()
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="文件超过 15MB 上限")
+
+    kind = file_kind(filename)
+    new_chunks: list[DocumentChunk] = []
+    data_uri = ""
+    caption = ""
+    if kind == "image":
+        data_uri = image_to_data_uri(data, filename)
+        if ingest:
+            desc_resp = await runtime.llm_client.vision_chat(
+                "请用中文详细描述这张图片：主体内容、图中所有可读文字(OCR)、图表/架构含义，200字以内。",
+                [data_uri],
+            )
+            caption = desc_resp.content.strip() or filename
+            img_id = f"IMG-U{file_id[:4].upper()}"
+            new_chunks.append(
+                DocumentChunk(
+                    chunk_id=img_id,
+                    doc_id=img_id,
+                    title=f"用户上传图片：{filename}",
+                    content=f"【图像资产 | {category}】{caption}",
+                    modality="image",
+                    metadata={"category": category, "path": f"/uploads/{file_id}{ext}"},
+                )
+            )
+    else:
+        try:
+            text = extract_text(data, filename).strip()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"文件解析失败: {exc}") from exc
+        if len(text) < 5:
+            raise HTTPException(status_code=400, detail="未能从文件中抽取到有效文字（扫描版 PDF 请转为图片上传）")
+        doc_id = f"USR-{file_id[:4].upper()}"
+        new_chunks = runtime.chunker.chunk_document(
+            doc_id=doc_id,
+            title=Path(filename).stem,
+            raw_text=text[:200000],
+            base_metadata={"category": category, "source_file": filename},
+        )
+        if not new_chunks:
+            raise HTTPException(status_code=400, detail="文档内容为空，无法切分知识块")
+
+    _remove_upload_chunks(file_id, entry)
+    _delete_upload_file(entry)
+    saved_name = f"{file_id}{ext}"
+    (UPLOAD_DIR / saved_name).write_bytes(data)
+    public_path = f"/uploads/{saved_name}"
+
+    new_entry: dict = {"filename": filename, "kind": kind, "path": public_path}
+    if kind == "image":
+        img_id = f"IMG-U{file_id[:4].upper()}"
+        new_entry.update({"data_uri": data_uri, "doc_id": img_id, "chunk_id": img_id})
+    else:
+        new_entry["doc_id"] = f"USR-{file_id[:4].upper()}"
+    UPLOAD_REGISTRY[file_id] = new_entry
+    runtime.custom_chunks.extend(new_chunks)
+    await runtime.rebuild_index()
+
+    result: dict = {
+        "ok": True,
+        "file_id": file_id,
+        "filename": filename,
+        "kind": kind,
+        "url": public_path,
+        "added_chunks": len(new_chunks),
+        "total_chunks": len(runtime.retriever.chunks),
+    }
+    if kind == "image":
+        result["chunk_id"] = f"IMG-U{file_id[:4].upper()}"
+        if caption:
+            result["caption"] = caption
+    else:
+        result["doc_id"] = f"USR-{file_id[:4].upper()}"
+        result["chars"] = len(text)
+    return result
+
+
+@app.delete("/api/upload/{file_id}")
+async def delete_uploaded_file(file_id: str) -> dict:
+    """删除已上传文件：移除知识库切块、删除磁盘原文件并重建索引."""
+    await runtime.ensure_ready()
+    entry = UPLOAD_REGISTRY.pop(file_id, None)
+    if not entry:
+        raise HTTPException(status_code=404, detail="文件不存在或服务重启后已失效")
+    removed_chunks = _remove_upload_chunks(file_id, entry)
+    _delete_upload_file(entry)
+    await runtime.rebuild_index()
+    return {
+        "ok": True,
+        "file_id": file_id,
+        "removed_chunks": removed_chunks,
+        "total_chunks": len(runtime.retriever.chunks),
+    }
 
 
 @app.post("/api/config/apikey")
