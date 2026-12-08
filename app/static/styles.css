@@ -1522,3 +1522,13 @@ html[data-theme="light"] .msg-doc-tag {
   background: #eff6ff;
   border-color: #7dd3fc;
 }
+
+.inline-report-img {
+  display: block;
+  max-width: 280px;
+  max-height: 210px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  margin: 8px 0;
+  object-fit: cover;
+}

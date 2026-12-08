@@ -210,6 +210,10 @@ function escapeHtml(str) {
 
 function formatInline(text) {
   let s = escapeHtml(text);
+  // 支持报告内直接渲染 ![标题](/uploads/xxx.png) 图片陈列
+  s = s.replace(/!\[([^\]]*)\]\(((?:\/uploads\/|\/assets\/)[A-Za-z0-9_./-]+)\)/g, (_, alt, url) => {
+    return `<img class="inline-report-img" src="${url}" alt="${alt}" />`;
+  });
   s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
   s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   s = s.replace(/~~([^~]+)~~/g, "<del>$1</del>");

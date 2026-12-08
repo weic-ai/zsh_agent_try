@@ -142,7 +142,7 @@ class DeepResearchAgent:
         ]
         img_task = self.retriever.retrieve(
             query=" ".join(unique_queries),
-            top_k=2,
+            top_k=4,
             mode=state.retrieval_mode,
             modality="image",
             tracer=tracer,
@@ -197,19 +197,24 @@ class DeepResearchAgent:
         }
 
     async def _critic_node(self, state: ResearchState, tracer: TraceCollector | None) -> dict[str, Any]:
-        """节点 3：核验召回证据覆盖度、决定是否改写补查，并强制执行最大迭代熔断."""
+        """节点 3：核验召回证据覆盖度（同时覆盖文本分块与多模态图像描述）、决定是否改写补查."""
         text_count = len(state.text_evidences)
-        # 检查子问题中是否还有关键维度未被当前召回内容覆盖
-        all_evidence_blob = "\n".join(e["content"].lower() for e in state.text_evidences.values())
+        img_count = len(state.image_evidences)
+        total_count = text_count + img_count
+        # 同时将文本证据与图像视觉描述纳入覆盖度核查（支持纯图片知识库检索！）
+        all_evidence_blob = "\n".join(
+            [e["content"].lower() for e in state.text_evidences.values()]
+            + [im["description"].lower() + " " + im["title"].lower() for im in state.image_evidences.values()]
+        )
         uncovered: list[str] = []
         for sq in state.sub_queries:
             tokens = [t for t in re.findall(r"[a-z0-9_-]{3,}|[\u4e00-\u9fff]{2,}", sq.lower())]
             if tokens and not any(tok in all_evidence_blob for tok in tokens[:3]):
                 uncovered.append(sq)
 
-        if text_count >= 2 and not uncovered:
+        if total_count >= 1 and (not uncovered or (text_count == 0 and img_count >= 1 and any(k in all_evidence_blob for k in re.findall(r"[\u4e00-\u9fff]{2,}", state.query.lower())))):
             state.critic_passed = True
-            note = f"第 {state.iteration} 轮核验通过：已锁定 {text_count} 条高置信文档证据与 {len(state.image_evidences)} 张关联架构图，覆盖全部子问题。"
+            note = f"第 {state.iteration} 轮核验通过：已锁定 {text_count} 条文本证据与 {img_count} 张匹配图像资产。"
             state.critic_notes.append(note)
             return {"passed": True, "note": note}
 
@@ -236,24 +241,26 @@ class DeepResearchAgent:
     async def _reporter_node(self, state: ResearchState, tracer: TraceCollector | None) -> dict[str, Any]:
         """节点 4：强制引用溯源报告生成 + 正则幻觉引用校验器 (Citation Grounding Verifier)."""
         ranked_texts = sorted(state.text_evidences.values(), key=lambda x: x["score"], reverse=True)[:5]
-        ranked_imgs = sorted(state.image_evidences.values(), key=lambda x: x["score"], reverse=True)[:2]
+        ranked_imgs = sorted(state.image_evidences.values(), key=lambda x: x["score"], reverse=True)[:4]
 
-        if self.llm.config.provider != "mock" and ranked_texts:
+        if self.llm.config.provider != "mock" and (ranked_texts or ranked_imgs):
             evidence_block = "\n\n".join(
                 f"证据编号: [{item['chunk_id']}]\n{item['content']}" for item in ranked_texts
-            )
+            ) or "（当前无文本分块，仅在多模态图像库中检索）"
             img_block = "\n".join(
-                f"图像编号: [{im['img_id']}] 标题: {im['title']} ({im['description']})" for im in ranked_imgs
-            )
+                f"图像编号: [{im['img_id']}] 标题: {im['title']} 预览路径: {im['path']} 视觉描述: {im['description']}"
+                for im in ranked_imgs
+            ) or "（当前无匹配图像资产）"
             prompt = [
                 {
                     "role": "system",
                     "content": (
-                        "你是 DeepSight 首席技术研究报告撰写器 Reporter。\n"
+                        "你是 DeepSight 多模态深度研究报告撰写器 Reporter。\n"
                         "要求：\n"
-                        "1. 严格基于下方提供的【检索证据】回答用户问题，使用清晰的 Markdown 小标题与要点列表；\n"
-                        "2. 每一条事实、参数或方案末尾必须标注真实证据编号，格式如 [DOC-201#C02] 或 [IMG-9001]；\n"
-                        "3. 严禁编造未在证据列表中出现的编号或虚构参数；若知识库未提及某部分，明确说明。"
+                        "1. 严格基于下方提供的【检索文档证据】与【检索多模态图像资产】回答用户问题（若只有图像资产命中，直接基于图像视觉描述进行陈列与分析，切勿声称未检索到内容！）；\n"
+                        "2. 每一条事实或匹配图片末尾必须标注真实证据编号，格式如 [DOC-201#C02] 或 [IMG-UXXXX]；\n"
+                        "3. 当用户要求展示/陈列图片且图像存在预览路径时，可在对应条目下用 Markdown 图片语法 `![标题](预览路径)` 直接把命中图片陈列出来；\n"
+                        "4. 严禁编造未在证据列表中出现的编号；若某张召回图片与用户问题无关（例如找鸭血粉丝汤但某张图是别的），请如实区分只陈列真正相关的图片。"
                     ),
                 },
                 {
@@ -296,32 +303,34 @@ class DeepResearchAgent:
         ranked_imgs: list[dict[str, Any]],
     ) -> str:
         """离线无 API Key 模式下：基于真实 RRF 召回证据动态合成结构化溯源研究报告."""
-        if not ranked_texts:
-            return "### 研究结论\n当前知识库中未检索到与该问题直接匹配的文档分块，请先在右侧知识库面板上传相关文档。"
+        if not ranked_texts and not ranked_imgs:
+            return "### 研究结论\n当前知识库为空或未检索到与该问题匹配的文本与图像资产，请先在右上角「文档管理」上传相关文档或图片。"
 
         lines = [
             f"### 深度研究报告：{state.query}",
             "",
             f"> **检索概览**：经 `{state.retrieval_mode.upper()}` 模式拆解为 **{len(state.sub_queries)}** 个子问题检索，"
-            f"共锁定 **{len(ranked_texts)}** 条核心文档证据与 **{len(ranked_imgs)}** 项多模态图像资产。",
-            "",
-            "#### 一、核心技术证据与解决方案",
+            f"共锁定 **{len(ranked_texts)}** 条文本证据与 **{len(ranked_imgs)}** 项多模态图像资产。",
         ]
-        for idx, item in enumerate(ranked_texts, 1):
-            body_lines = [ln.strip() for ln in item["content"].splitlines() if ln.strip()]
-            header = body_lines[0] if body_lines else item["title"]
-            detail = " ".join(body_lines[1:]) if len(body_lines) > 1 else item["content"]
-            lines.append(
-                f"{idx}. **{header}** —— {detail} [{item['chunk_id']}]"
-            )
+        if ranked_texts:
+            lines.extend(["", "#### 一、核心文档证据与结论"])
+            for idx, item in enumerate(ranked_texts, 1):
+                body_lines = [ln.strip() for ln in item["content"].splitlines() if ln.strip()]
+                header = body_lines[0] if body_lines else item["title"]
+                detail = " ".join(body_lines[1:]) if len(body_lines) > 1 else item["content"]
+                lines.append(
+                    f"{idx}. **{header}** —— {detail} [{item['chunk_id']}]"
+                )
 
         if ranked_imgs:
-            lines.extend(["", "#### 二、关联多模态架构与视觉资产"])
+            lines.extend(["", "#### 关联多模态图像资产"])
             for im in ranked_imgs:
                 desc = im["description"].split("】", 1)[-1].strip()
                 lines.append(
-                    f"- **{im['title']}**（路径：`{im['path']}`）：{desc} [{im['img_id']}]"
+                    f"- **{im['title']}**：{desc} [{im['img_id']}]"
                 )
+                if im.get("path"):
+                    lines.append(f"  ![{im['title']}]({im['path']})")
 
         lines.extend(
             [
