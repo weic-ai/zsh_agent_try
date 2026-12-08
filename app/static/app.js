@@ -720,9 +720,71 @@ elQueryInput.addEventListener("keydown", (e) => {
   }
 });
 
-// 弹窗交互：导入文档 & API Key 切换
+// 文档管理：列出 / 删除已上传文档
+async function loadUploadList() {
+  const box = document.getElementById("uploadList");
+  const countEl = document.getElementById("docListCount");
+  if (!box) return;
+  box.innerHTML = `<div class="empty-small">加载中…</div>`;
+  try {
+    const res = await fetch("/api/uploads");
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "加载失败");
+    const items = data.items || [];
+    countEl.textContent = items.length;
+    if (!items.length) {
+      box.innerHTML = `<div class="empty-small">暂无已上传文档</div>`;
+      return;
+    }
+    box.innerHTML = items.map((it) => {
+      const icon = it.kind === "image" ? "🖼" : "📄";
+      const source = it.type === "file" ? "文件上传" : "文本导入";
+      return `
+        <div class="upload-item">
+          <span class="upload-icon">${icon}</span>
+          <div class="upload-item-main">
+            <div class="upload-item-name" title="${escapeHtml(it.filename || "")}">${escapeHtml(it.filename || "未命名")}</div>
+            <div class="upload-item-meta">${source} · ${Number(it.chunks) || 0} 块</div>
+          </div>
+          <button class="upload-del" type="button" title="删除文档"
+            data-del-type="${it.type}" data-file-id="${escapeHtml(it.file_id || "")}"
+            data-doc-id="${escapeHtml(it.doc_id || "")}">🗑</button>
+        </div>`;
+    }).join("");
+  } catch (err) {
+    countEl.textContent = "0";
+    box.innerHTML = `<div class="empty-small">加载失败：${escapeHtml(err.message)}</div>`;
+  }
+}
+
 document.getElementById("btnOpenIngest").addEventListener("click", () => {
   document.getElementById("ingestModal").classList.remove("hidden");
+  loadUploadList();
+});
+
+document.getElementById("btnRefreshDocs").addEventListener("click", loadUploadList);
+
+document.getElementById("uploadList").addEventListener("click", async (e) => {
+  const btn = e.target.closest("[data-del-type]");
+  if (!btn) return;
+  const name = btn.closest(".upload-item")?.querySelector(".upload-item-name")?.textContent || "该文档";
+  if (!confirm(`删除文档「${name}」？其知识库切块会一并移除。`)) return;
+  const type = btn.getAttribute("data-del-type");
+  const target = type === "file"
+    ? `/api/upload/${encodeURIComponent(btn.getAttribute("data-file-id"))}`
+    : `/api/documents/${encodeURIComponent(btn.getAttribute("data-doc-id"))}`;
+  btn.disabled = true;
+  try {
+    const res = await fetch(target, { method: "DELETE" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "删除失败");
+    await loadUploadList();
+    await refreshStatus();
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    btn.disabled = false;
+  }
 });
 
 document.getElementById("btnOpenKey").addEventListener("click", () => {
@@ -752,6 +814,7 @@ document.getElementById("btnSubmitDoc").addEventListener("click", async () => {
     document.getElementById("docTitleInput").value = "";
     document.getElementById("docBodyInput").value = "";
     await refreshStatus();
+    await loadUploadList();
     alert(`入库成功！已自动切分为 ${data.added_chunks} 个带面包屑知识块（编号前缀 ${data.doc_id}），现在可以直接提问测试！`);
   } catch (err) {
     alert(err.message);

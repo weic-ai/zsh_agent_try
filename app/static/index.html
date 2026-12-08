@@ -30,7 +30,7 @@
       <div id="kbBadge" class="kb-pill">知识库 -- 块</div>
       <button id="btnOpenSessions" class="btn btn-ghost" type="button">历史</button>
       <button id="btnTheme" class="btn btn-ghost theme-toggle" type="button" title="切换主题">☀️</button>
-      <button id="btnOpenIngest" class="btn btn-ghost">导入文档</button>
+      <button id="btnOpenIngest" class="btn btn-ghost">文档管理</button>
       <button id="btnOpenKey" class="btn btn-ghost">模型设置</button>
     </div>
   </header>
@@ -167,11 +167,18 @@
   <div id="ingestModal" class="modal-backdrop hidden">
     <div class="modal">
       <div class="modal-header">
-        <h3>导入文档</h3>
+        <h3>文档管理</h3>
         <button class="close-btn" data-close="ingestModal">✕</button>
       </div>
-      <p class="modal-tip">按 Markdown 标题切分，并重建检索索引。</p>
-      <label class="field-label">标题</label>
+      <p class="modal-tip">管理已上传文档，或导入新的 Markdown 文本。</p>
+      <div class="doc-list-head">
+        <span>知识库文档 <span id="docListCount" class="count-tag">0</span></span>
+        <button id="btnRefreshDocs" class="btn btn-ghost btn-mini" type="button">刷新</button>
+      </div>
+      <div id="uploadList" class="upload-list">
+        <div class="empty-small">加载中…</div>
+      </div>
+      <label class="field-label">导入新文档</label>
       <input id="docTitleInput" type="text" placeholder="文档标题" />
       <label class="field-label">分类</label>
       <input id="docCatInput" type="text" value="custom" placeholder="custom" />

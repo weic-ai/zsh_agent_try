@@ -290,6 +290,8 @@ data/                       # 知识库与上传文件
 | POST | `/api/upload` | 上传图片 / PDF / Word / 文本 |
 | PUT | `/api/upload/{file_id}` | 替换已上传文件内容并重建索引 |
 | DELETE | `/api/upload/{file_id}` | 删除上传文件及其知识库切块 |
+| GET | `/api/uploads` | 列出文件上传与文本导入文档（类型、文件名、chunk 数） |
+| DELETE | `/api/documents/{doc_id}` | 删除文本导入文档；若为上传文件则转交文件删除 |
 | POST | `/api/config/apikey` | 热更新 API Key，`clear` 切回 Mock |
 | POST | `/api/agent/stream` | SSE：自动路由对话或研究 |
 | POST | `/api/research/stream` | SSE：强制走深度研究 |

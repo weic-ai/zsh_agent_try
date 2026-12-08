@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import uuid
 from pathlib import Path
 from typing import AsyncIterator
@@ -213,6 +214,8 @@ async def upload_file(
             "data_uri": data_uri,
             "doc_id": img_id,
             "chunk_id": img_id,
+            "category": category,
+            "created_at": int(time.time() * 1000),
         }
         if ingest:
             desc_resp = await runtime.llm_client.vision_chat(
@@ -241,7 +244,14 @@ async def upload_file(
     if len(text) < 5:
         raise HTTPException(status_code=400, detail="未能从文件中抽取到有效文字（扫描版 PDF 请转为图片上传）")
     doc_id = f"USR-{file_id[:4].upper()}"
-    UPLOAD_REGISTRY[file_id] = {"filename": filename, "kind": kind, "path": public_path, "doc_id": doc_id}
+    UPLOAD_REGISTRY[file_id] = {
+        "filename": filename,
+        "kind": kind,
+        "path": public_path,
+        "doc_id": doc_id,
+        "category": category,
+        "created_at": int(time.time() * 1000),
+    }
     new_chunks = runtime.chunker.chunk_document(
         doc_id=doc_id,
         title=Path(filename).stem,
@@ -324,7 +334,15 @@ async def update_uploaded_file(
     (UPLOAD_DIR / saved_name).write_bytes(data)
     public_path = f"/uploads/{saved_name}"
 
-    new_entry: dict = {"filename": filename, "kind": kind, "path": public_path}
+    now_ms = int(time.time() * 1000)
+    new_entry: dict = {
+        "filename": filename,
+        "kind": kind,
+        "path": public_path,
+        "category": category,
+        "created_at": entry.get("created_at") or now_ms,
+        "updated_at": now_ms,
+    }
     if kind == "image":
         img_id = f"IMG-U{file_id[:4].upper()}"
         new_entry.update({"data_uri": data_uri, "doc_id": img_id, "chunk_id": img_id})
@@ -367,6 +385,82 @@ async def delete_uploaded_file(file_id: str) -> dict:
         "ok": True,
         "file_id": file_id,
         "removed_chunks": removed_chunks,
+        "total_chunks": len(runtime.retriever.chunks),
+    }
+
+
+@app.get("/api/uploads")
+async def list_uploads() -> dict:
+    """列出知识库中用户添加的文档：文件上传与文本导入."""
+    await runtime.ensure_ready()
+    chunk_counts: dict[str, int] = {}
+    for chunk in runtime.custom_chunks:
+        chunk_counts[chunk.doc_id] = chunk_counts.get(chunk.doc_id, 0) + 1
+
+    file_doc_ids = {e.get("doc_id") for e in UPLOAD_REGISTRY.values() if e.get("doc_id")}
+    items: list[dict] = []
+    for file_id, entry in UPLOAD_REGISTRY.items():
+        doc_id = entry.get("doc_id", "")
+        items.append(
+            {
+                "type": "file",
+                "file_id": file_id,
+                "doc_id": doc_id,
+                "filename": entry.get("filename", ""),
+                "kind": entry.get("kind", "document"),
+                "url": entry.get("path", ""),
+                "category": entry.get("category", "upload"),
+                "chunks": chunk_counts.get(doc_id, 0),
+                "created_at": entry.get("created_at"),
+                "updated_at": entry.get("updated_at") or entry.get("created_at"),
+            }
+        )
+
+    grouped: dict[str, list[DocumentChunk]] = {}
+    for chunk in runtime.custom_chunks:
+        if chunk.doc_id in file_doc_ids:
+            continue
+        grouped.setdefault(chunk.doc_id, []).append(chunk)
+    for doc_id, chunks in grouped.items():
+        first = chunks[0]
+        meta = first.metadata or {}
+        items.append(
+            {
+                "type": "text",
+                "file_id": None,
+                "doc_id": doc_id,
+                "filename": first.title,
+                "kind": first.modality,
+                "url": "",
+                "category": meta.get("category", "custom"),
+                "chunks": len(chunks),
+                "created_at": None,
+                "updated_at": None,
+            }
+        )
+
+    items.sort(key=lambda x: x.get("updated_at") or x.get("created_at") or 0, reverse=True)
+    return {"items": items, "total": len(items)}
+
+
+@app.delete("/api/documents/{doc_id}")
+async def delete_custom_document(doc_id: str) -> dict:
+    """删除文本导入的文档切块；若 doc_id 属于上传文件则转交文件删除逻辑."""
+    await runtime.ensure_ready()
+    for file_id, entry in UPLOAD_REGISTRY.items():
+        if entry.get("doc_id") == doc_id:
+            return await delete_uploaded_file(file_id)
+
+    before = len(runtime.custom_chunks)
+    runtime.custom_chunks = [c for c in runtime.custom_chunks if c.doc_id != doc_id]
+    removed = before - len(runtime.custom_chunks)
+    if removed == 0:
+        raise HTTPException(status_code=404, detail="文档不存在")
+    await runtime.rebuild_index()
+    return {
+        "ok": True,
+        "doc_id": doc_id,
+        "removed_chunks": removed,
         "total_chunks": len(runtime.retriever.chunks),
     }
 
