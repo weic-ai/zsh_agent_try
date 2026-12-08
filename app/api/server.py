@@ -30,7 +30,9 @@ from app.rag.knowledge_seed import build_seed_chunks
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
-UPLOAD_DIR = ROOT_DIR / "data" / "uploads"
+DATA_DIR = ROOT_DIR / "data"
+UPLOAD_DIR = DATA_DIR / "uploads"
+KB_STATE_PATH = DATA_DIR / "kb_state.json"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 # file_id -> {"filename", "kind", "path", "data_uri"(图片), "doc_id", "chunk_id"(图片)}
@@ -62,29 +64,93 @@ class ApiKeyUpdateRequest(BaseModel):
 
 
 class DeepSightRuntime:
-    """管理全局检索引擎、自定义文档、日常对话 Agent 与深度研究状态机实例."""
+    """管理全局检索引擎、持久化知识库、日常对话 Agent 与深度研究状态机实例."""
 
     def __init__(self) -> None:
         self.chunker = SemanticChunker(chunk_size=260, chunk_overlap=50)
         self.custom_chunks: list[DocumentChunk] = []
+        self.deleted_seed_doc_ids: set[str] = set()
         self.llm_client = AsyncLLMClient()
         self.retriever = HybridMultimodalRetriever(llm_client=self.llm_client, rrf_k=60)
         self.agent = DeepResearchAgent(llm_client=self.llm_client, retriever=self.retriever)
         self.chat_agent = GeneralChatAgent(llm_client=self.llm_client, retriever=self.retriever)
         self._initialized = False
 
+    def load_persisted_state(self) -> None:
+        """从 data/kb_state.json 恢复用户上传文档、导入文本及已删除的内置示例记录."""
+        if not KB_STATE_PATH.is_file():
+            return
+        try:
+            raw = json.loads(KB_STATE_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            return
+
+        self.deleted_seed_doc_ids = set(raw.get("deleted_seed_doc_ids") or [])
+        self.custom_chunks = [
+            DocumentChunk(
+                chunk_id=c["chunk_id"],
+                doc_id=c["doc_id"],
+                title=c["title"],
+                content=c["content"],
+                modality=c.get("modality", "text"),
+                metadata=dict(c.get("metadata") or {}),
+            )
+            for c in (raw.get("custom_chunks") or [])
+            if isinstance(c, dict) and c.get("chunk_id") and c.get("doc_id")
+        ]
+
+        UPLOAD_REGISTRY.clear()
+        for fid, entry in (raw.get("uploads") or {}).items():
+            if not isinstance(entry, dict):
+                continue
+            item = dict(entry)
+            if item.get("kind") == "image" and item.get("path", "").startswith("/uploads/"):
+                disk_file = UPLOAD_DIR / item["path"][len("/uploads/") :]
+                if disk_file.is_file():
+                    item["data_uri"] = image_to_data_uri(disk_file.read_bytes(), item.get("filename") or disk_file.name)
+            UPLOAD_REGISTRY[fid] = item
+
+    def save_persisted_state(self) -> None:
+        """将当前知识库状态持久化到 data/kb_state.json（不保存体积较大的 base64 data_uri）."""
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        serializable_uploads = {
+            fid: {k: v for k, v in entry.items() if k != "data_uri"}
+            for fid, entry in UPLOAD_REGISTRY.items()
+        }
+        payload = {
+            "deleted_seed_doc_ids": sorted(self.deleted_seed_doc_ids),
+            "uploads": serializable_uploads,
+            "custom_chunks": [
+                {
+                    "chunk_id": c.chunk_id,
+                    "doc_id": c.doc_id,
+                    "title": c.title,
+                    "content": c.content,
+                    "modality": c.modality,
+                    "metadata": c.metadata,
+                }
+                for c in self.custom_chunks
+            ],
+        }
+        KB_STATE_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def active_seed_chunks(self) -> list[DocumentChunk]:
+        return [c for c in build_seed_chunks(self.chunker) if c.doc_id not in self.deleted_seed_doc_ids]
+
     async def ensure_ready(self) -> None:
         if not self._initialized:
+            self.load_persisted_state()
             await self.rebuild_index()
             self._initialized = True
 
     async def rebuild_index(self) -> None:
         self.llm_client = AsyncLLMClient(LLMConfig.from_env())
         self.retriever = HybridMultimodalRetriever(llm_client=self.llm_client, rrf_k=60)
-        all_chunks = build_seed_chunks(self.chunker) + self.custom_chunks
+        all_chunks = self.active_seed_chunks() + self.custom_chunks
         await self.retriever.index_chunks(all_chunks)
         self.agent = DeepResearchAgent(llm_client=self.llm_client, retriever=self.retriever)
         self.chat_agent = GeneralChatAgent(llm_client=self.llm_client, retriever=self.retriever)
+        self.save_persisted_state()
         self._initialized = True
 
 
@@ -391,7 +457,7 @@ async def delete_uploaded_file(file_id: str) -> dict:
 
 @app.get("/api/uploads")
 async def list_uploads() -> dict:
-    """列出知识库中用户添加的文档：文件上传与文本导入."""
+    """列出知识库中全部生效文档：文件上传、文本导入与内置示例（与右上角块数完全对齐）."""
     await runtime.ensure_ready()
     chunk_counts: dict[str, int] = {}
     for chunk in runtime.custom_chunks:
@@ -440,29 +506,98 @@ async def list_uploads() -> dict:
         )
 
     items.sort(key=lambda x: x.get("updated_at") or x.get("created_at") or 0, reverse=True)
-    return {"items": items, "total": len(items)}
+
+    # 追加当前仍处于启用状态的内置示例文档/图像，确保与右上角统计完全一致且允许用户删除
+    seed_grouped: dict[str, list[DocumentChunk]] = {}
+    for sc in runtime.active_seed_chunks():
+        seed_grouped.setdefault(sc.doc_id, []).append(sc)
+    for doc_id, schunks in seed_grouped.items():
+        first = schunks[0]
+        meta = first.metadata or {}
+        items.append(
+            {
+                "type": "seed",
+                "file_id": None,
+                "doc_id": doc_id,
+                "filename": first.title,
+                "kind": first.modality,
+                "url": meta.get("path", ""),
+                "category": meta.get("category", "seed"),
+                "chunks": len(schunks),
+                "created_at": 0,
+                "updated_at": 0,
+            }
+        )
+
+    return {
+        "items": items,
+        "total": len(items),
+        "has_deleted_seeds": len(runtime.deleted_seed_doc_ids) > 0,
+    }
 
 
 @app.delete("/api/documents/{doc_id}")
 async def delete_custom_document(doc_id: str) -> dict:
-    """删除文本导入的文档切块；若 doc_id 属于上传文件则转交文件删除逻辑."""
+    """删除任意知识库文档（支持上传文件、文本导入与内置示例文档）."""
     await runtime.ensure_ready()
-    for file_id, entry in UPLOAD_REGISTRY.items():
+    for file_id, entry in list(UPLOAD_REGISTRY.items()):
         if entry.get("doc_id") == doc_id:
             return await delete_uploaded_file(file_id)
 
     before = len(runtime.custom_chunks)
     runtime.custom_chunks = [c for c in runtime.custom_chunks if c.doc_id != doc_id]
     removed = before - len(runtime.custom_chunks)
-    if removed == 0:
-        raise HTTPException(status_code=404, detail="文档不存在")
+    if removed > 0:
+        await runtime.rebuild_index()
+        return {
+            "ok": True,
+            "doc_id": doc_id,
+            "removed_chunks": removed,
+            "total_chunks": len(runtime.retriever.chunks),
+        }
+
+    seed_matches = [c for c in runtime.active_seed_chunks() if c.doc_id == doc_id]
+    if seed_matches:
+        runtime.deleted_seed_doc_ids.add(doc_id)
+        await runtime.rebuild_index()
+        return {
+            "ok": True,
+            "doc_id": doc_id,
+            "removed_chunks": len(seed_matches),
+            "total_chunks": len(runtime.retriever.chunks),
+        }
+
+    raise HTTPException(status_code=404, detail="文档不存在或已被删除")
+
+
+@app.post("/api/kb/clear")
+async def clear_all_knowledge() -> dict:
+    """一键清空全部知识库（移除所有上传文件、导入文本及内置示例，归零为纯净空白库）."""
+    await runtime.ensure_ready()
+    for entry in list(UPLOAD_REGISTRY.values()):
+        _delete_upload_file(entry)
+    UPLOAD_REGISTRY.clear()
+    # 同时清理磁盘 uploads 目录下可能遗留的无主旧文件
+    for f in UPLOAD_DIR.glob("*"):
+        if f.is_file():
+            try:
+                f.unlink()
+            except OSError:
+                pass
+    runtime.custom_chunks.clear()
+    all_seed_ids = {c.doc_id for c in build_seed_chunks(runtime.chunker)}
+    runtime.deleted_seed_doc_ids = set(all_seed_ids)
     await runtime.rebuild_index()
-    return {
-        "ok": True,
-        "doc_id": doc_id,
-        "removed_chunks": removed,
-        "total_chunks": len(runtime.retriever.chunks),
-    }
+    return {"ok": True, "total_chunks": len(runtime.retriever.chunks)}
+
+
+@app.post("/api/kb/restore-seeds")
+async def restore_seed_knowledge() -> dict:
+    """一键恢复默认内置示例文档与架构图."""
+    await runtime.ensure_ready()
+    runtime.deleted_seed_doc_ids.clear()
+    await runtime.rebuild_index()
+    return {"ok": True, "total_chunks": len(runtime.retriever.chunks)}
 
 
 @app.post("/api/config/apikey")

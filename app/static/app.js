@@ -720,10 +720,11 @@ elQueryInput.addEventListener("keydown", (e) => {
   }
 });
 
-// 文档管理：列出 / 删除已上传文档
+// 文档管理：列出 / 删除已上传与内置示例文档
 async function loadUploadList() {
   const box = document.getElementById("uploadList");
   const countEl = document.getElementById("docListCount");
+  const restoreBtn = document.getElementById("btnRestoreSeeds");
   if (!box) return;
   box.innerHTML = `<div class="empty-small">加载中…</div>`;
   try {
@@ -732,21 +733,24 @@ async function loadUploadList() {
     if (!res.ok) throw new Error(data.detail || "加载失败");
     const items = data.items || [];
     countEl.textContent = items.length;
+    if (restoreBtn) {
+      restoreBtn.classList.toggle("hidden", !data.has_deleted_seeds);
+    }
     if (!items.length) {
-      box.innerHTML = `<div class="empty-small">暂无已上传文档</div>`;
+      box.innerHTML = `<div class="empty-small">当前知识库为空（0 文本 · 0 图像），可上传文件或点击右上「恢复示例」</div>`;
       return;
     }
     box.innerHTML = items.map((it) => {
       const icon = it.kind === "image" ? "🖼" : "📄";
-      const source = it.type === "file" ? "文件上传" : "文本导入";
+      const source = it.type === "file" ? "文件上传" : (it.type === "seed" ? "内置示例" : "文本导入");
       return `
         <div class="upload-item">
           <span class="upload-icon">${icon}</span>
           <div class="upload-item-main">
-            <div class="upload-item-name" title="${escapeHtml(it.filename || "")}">${escapeHtml(it.filename || "未命名")}</div>
+            <div class="upload-item-name" title="${escapeHtml(it.filename || "")}">[${escapeHtml(it.doc_id || "")}] ${escapeHtml(it.filename || "未命名")}</div>
             <div class="upload-item-meta">${source} · ${Number(it.chunks) || 0} 块</div>
           </div>
-          <button class="upload-del" type="button" title="删除文档"
+          <button class="upload-del" type="button" title="删除该文档"
             data-del-type="${it.type}" data-file-id="${escapeHtml(it.file_id || "")}"
             data-doc-id="${escapeHtml(it.doc_id || "")}">🗑</button>
         </div>`;
@@ -764,11 +768,45 @@ document.getElementById("btnOpenIngest").addEventListener("click", () => {
 
 document.getElementById("btnRefreshDocs").addEventListener("click", loadUploadList);
 
+document.getElementById("btnClearAllDocs").addEventListener("click", async () => {
+  if (!confirm("确定清空知识库中的全部文档（含内置示例与上传文件）？当前对话也会自动开启新会话以彻底隔离旧文件上下文。")) return;
+  const btn = document.getElementById("btnClearAllDocs");
+  btn.disabled = true;
+  try {
+    const res = await fetch("/api/kb/clear", { method: "POST" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "清空失败");
+    startNewSession();
+    await loadUploadList();
+    await refreshStatus();
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+document.getElementById("btnRestoreSeeds").addEventListener("click", async () => {
+  const btn = document.getElementById("btnRestoreSeeds");
+  btn.disabled = true;
+  try {
+    const res = await fetch("/api/kb/restore-seeds", { method: "POST" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "恢复失败");
+    await loadUploadList();
+    await refreshStatus();
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 document.getElementById("uploadList").addEventListener("click", async (e) => {
   const btn = e.target.closest("[data-del-type]");
   if (!btn) return;
   const name = btn.closest(".upload-item")?.querySelector(".upload-item-name")?.textContent || "该文档";
-  if (!confirm(`删除文档「${name}」？其知识库切块会一并移除。`)) return;
+  if (!confirm(`删除文档「${name}」？其知识库切块将立即移除，并自动开启新会话避免旧聊天记忆残留。`)) return;
   const type = btn.getAttribute("data-del-type");
   const target = type === "file"
     ? `/api/upload/${encodeURIComponent(btn.getAttribute("data-file-id"))}`
@@ -778,6 +816,7 @@ document.getElementById("uploadList").addEventListener("click", async (e) => {
     const res = await fetch(target, { method: "DELETE" });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "删除失败");
+    startNewSession();
     await loadUploadList();
     await refreshStatus();
   } catch (err) {

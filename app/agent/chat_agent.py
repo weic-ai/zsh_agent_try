@@ -181,6 +181,9 @@ class IntentRouter:
         if requested_mode == "research":
             return "research", "用户手动指定：知识库深度研究模式"
 
+        if not retriever.chunks:
+            return "chat", "智能路由：当前知识库为空 -> 通用对话 Agent"
+
         q_low = query.strip().lower()
         if len(q_low) <= 6 and not any(k in q_low for k in cls._RESEARCH_FORCE_HINTS):
             return "chat", "智能路由：短句日常交流 -> 通用对话 Agent"

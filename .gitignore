@@ -8,3 +8,5 @@ venv/
 dist/
 build/
 data/uploads/
+data/kb_state.json
+
