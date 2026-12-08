@@ -27,7 +27,7 @@ class LLMConfig:
     base_url: str
     model: str
     embedding_model: str = "qwen3.7-text-embedding"
-    vision_model: str = "qwen3.8-omni-flash"
+    vision_model: str = os.getenv("VISION_MODEL", "qwen3-vl-plus")
     timeout_seconds: float = 45.0
     max_retries: int = 3
     temperature: float = 0.2

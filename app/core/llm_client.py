@@ -201,6 +201,45 @@ class AsyncLLMClient:
             model=self.config.model,
         )
 
+    async def vision_chat(
+        self,
+        prompt: str,
+        image_data_uris: list[str],
+        history: list[dict[str, Any]] | None = None,
+        tracer: TraceCollector | None = None,
+    ) -> LLMResponse:
+        """多模态视觉理解：将图片 (base64 data URI) 与文字问题一起发给视觉大模型 (默认 qwen3-vl-plus)."""
+        if self.config.provider == "mock":
+            await asyncio.sleep(0.02)
+            return LLMResponse(
+                content=(
+                    f"（离线 Mock 模式）已收到 {len(image_data_uris)} 张图片。"
+                    "填入阿里云百炼 API Key 后，将由 qwen3-vl-plus 视觉模型真实识别图片内容、OCR 文字并回答你的问题。"
+                ),
+                model="mock-vision",
+            )
+
+        content: list[dict[str, Any]] = [
+            {"type": "image_url", "image_url": {"url": uri}} for uri in image_data_uris
+        ]
+        content.append({"type": "text", "text": prompt})
+        messages: list[dict[str, Any]] = [*(history or []), {"role": "user", "content": content}]
+        payload = {"model": self.config.vision_model, "messages": messages, "temperature": self.config.temperature}
+        url = f"{self.config.base_url.rstrip('/')}/chat/completions"
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.config.api_key}"}
+
+        async def _do() -> LLMResponse:
+            raw = await asyncio.to_thread(self._sync_post, url, json.dumps(payload).encode("utf-8"), headers)
+            return self._parse_openai_response(raw)
+
+        if tracer is not None:
+            with tracer.start_span(name=f"vision:{self.config.vision_model}", kind="llm", images=len(image_data_uris)) as span:
+                resp = await _do()
+                span.prompt_tokens = resp.prompt_tokens
+                span.completion_tokens = resp.completion_tokens
+                return resp
+        return await _do()
+
     async def embed(
         self,
         texts: list[str],

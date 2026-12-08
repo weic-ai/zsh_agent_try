@@ -123,8 +123,12 @@
             </button>
           </div>
 
-          <div class="input-row">
-            <textarea id="queryInput" rows="2" placeholder="随便聊点什么、让它写代码，或者提问知识库里的技术难题（Enter 发送，Shift+Enter 换行）..."></textarea>
+          <div id="attachBar" class="attach-bar hidden"></div>
+          <div class="input-row" id="dropZone">
+            <button id="btnAttach" class="btn btn-ghost attach-btn" title="上传图片 / PDF / Word / TXT / Markdown">📎</button>
+            <input id="fileInput" type="file" multiple class="hidden"
+              accept=".png,.jpg,.jpeg,.webp,.gif,.bmp,.pdf,.docx,.txt,.md,.markdown,.py,.cpp,.c,.h,.java,.js,.json,.csv,.log" />
+            <textarea id="queryInput" rows="2" placeholder="聊天、写代码、问知识库；点 📎 或直接拖拽/粘贴图片和文件（图片可直接提问，文档自动入库）..."></textarea>
             <button id="btnRun" class="btn btn-primary">发送消息</button>
           </div>
         </div>

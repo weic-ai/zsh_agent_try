@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 from typing import AsyncIterator
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -23,11 +23,17 @@ from app.core.config import LLMConfig
 from app.core.llm_client import AsyncLLMClient
 from app.core.trace import TraceCollector
 from app.rag.chunker import DocumentChunk, SemanticChunker
+from app.rag.file_parser import SUPPORTED_EXTS, extract_text, file_kind, image_to_data_uri
 from app.rag.hybrid_retriever import HybridMultimodalRetriever
 from app.rag.knowledge_seed import build_seed_chunks
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+UPLOAD_DIR = ROOT_DIR / "data" / "uploads"
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+MAX_UPLOAD_BYTES = 15 * 1024 * 1024
+# file_id -> {"filename", "kind", "path", "data_uri"(图片)}
+UPLOAD_REGISTRY: dict[str, dict] = {}
 
 
 class ChatTurnItem(BaseModel):
@@ -41,6 +47,7 @@ class AgentStreamRequest(BaseModel):
     retrieval_mode: str = Field(default="hybrid", pattern="^(hybrid|bm25|vector)$")
     max_iterations: int = Field(default=2, ge=1, le=4)
     history: list[ChatTurnItem] = Field(default_factory=list)
+    attachments: list[str] = Field(default_factory=list, max_length=6, description="已上传图片的 file_id 列表")
 
 
 class DocumentIngestRequest(BaseModel):
@@ -142,6 +149,76 @@ async def ingest_document(req: DocumentIngestRequest) -> dict:
     }
 
 
+@app.post("/api/upload")
+async def upload_file(
+    file: UploadFile = File(...),
+    ingest: bool = Form(default=True),
+    category: str = Form(default="upload"),
+) -> dict:
+    """统一文件上传接口：
+    - 图片 (png/jpg/webp...)：保存并返回 file_id，可作为对话附件交给视觉模型识别；ingest=true 时同时由视觉模型生成描述写入多模态知识库；
+    - 文档 (pdf/docx/txt/md/代码)：抽取文本 -> SemanticChunker 切分 -> 重建 BM25 + 向量双索引.
+    """
+    await runtime.ensure_ready()
+    filename = Path(file.filename or "upload.bin").name
+    ext = Path(filename).suffix.lower()
+    if ext not in SUPPORTED_EXTS:
+        raise HTTPException(status_code=400, detail=f"不支持的文件类型 {ext}，支持: {', '.join(sorted(SUPPORTED_EXTS))}")
+    data = await file.read()
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="文件超过 15MB 上限")
+
+    file_id = uuid.uuid4().hex[:10]
+    saved_name = f"{file_id}{ext}"
+    (UPLOAD_DIR / saved_name).write_bytes(data)
+    kind = file_kind(filename)
+    public_path = f"/uploads/{saved_name}"
+    result: dict = {"ok": True, "file_id": file_id, "filename": filename, "kind": kind, "url": public_path, "added_chunks": 0}
+
+    if kind == "image":
+        data_uri = image_to_data_uri(data, filename)
+        UPLOAD_REGISTRY[file_id] = {"filename": filename, "kind": kind, "path": public_path, "data_uri": data_uri}
+        if ingest:
+            desc_resp = await runtime.llm_client.vision_chat(
+                "请用中文详细描述这张图片：主体内容、图中所有可读文字(OCR)、图表/架构含义，200字以内。",
+                [data_uri],
+            )
+            caption = desc_resp.content.strip() or filename
+            img_id = f"IMG-U{file_id[:4].upper()}"
+            runtime.custom_chunks.append(
+                DocumentChunk(
+                    chunk_id=img_id,
+                    doc_id=img_id,
+                    title=f"用户上传图片：{filename}",
+                    content=f"【图像资产 | {category}】{caption}",
+                    modality="image",
+                    metadata={"category": category, "path": public_path},
+                )
+            )
+            await runtime.rebuild_index()
+            result.update({"added_chunks": 1, "chunk_id": img_id, "caption": caption})
+        return result
+
+    try:
+        text = extract_text(data, filename).strip()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"文件解析失败: {exc}") from exc
+    if len(text) < 5:
+        raise HTTPException(status_code=400, detail="未能从文件中抽取到有效文字（扫描版 PDF 请转为图片上传）")
+    UPLOAD_REGISTRY[file_id] = {"filename": filename, "kind": kind, "path": public_path}
+    doc_id = f"USR-{file_id[:4].upper()}"
+    new_chunks = runtime.chunker.chunk_document(
+        doc_id=doc_id,
+        title=Path(filename).stem,
+        raw_text=text[:200000],
+        base_metadata={"category": category, "source_file": filename},
+    )
+    runtime.custom_chunks.extend(new_chunks)
+    await runtime.rebuild_index()
+    result.update({"doc_id": doc_id, "added_chunks": len(new_chunks), "chars": len(text), "total_chunks": len(runtime.retriever.chunks)})
+    return result
+
+
 @app.post("/api/config/apikey")
 async def update_api_key(req: ApiKeyUpdateRequest) -> dict:
     if os.getenv("DEEPSIGHT_PUBLIC_DEMO") == "1":
@@ -176,6 +253,27 @@ async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
     async def _event_gen() -> AsyncIterator[str]:
         tracer = TraceCollector()
         try:
+            image_uris = [
+                UPLOAD_REGISTRY[fid]["data_uri"]
+                for fid in req.attachments
+                if fid in UPLOAD_REGISTRY and UPLOAD_REGISTRY[fid].get("data_uri")
+            ]
+            if image_uris:
+                reason = f"检测到 {len(image_uris)} 张图片附件 -> 多模态视觉模型 ({runtime.llm_client.config.vision_model})"
+                yield f"data: {json.dumps({'type': 'route_decision', 'route': 'chat', 'reason': reason}, ensure_ascii=False)}\n\n"
+                hist = [{"role": h.role, "content": h.content} for h in req.history[-8:]]
+                vresp = await runtime.llm_client.vision_chat(req.query.strip(), image_uris, history=hist, tracer=tracer)
+                done_vision = {
+                    "type": "chat_reply",
+                    "route": "vision",
+                    "route_reason": reason,
+                    "reply_markdown": vresp.content.strip(),
+                    "used_tools": [{"name": "vision_understanding", "arguments": "", "output": ""}],
+                    "trace": tracer.summary(),
+                }
+                yield f"data: {json.dumps(done_vision, ensure_ascii=False)}\n\n"
+                return
+
             with tracer.start_span("router:intent_classify", kind="node", requested_mode=req.agent_mode):
                 route, route_reason = IntentRouter.decide_route(
                     query=req.query,
@@ -276,6 +374,7 @@ async def serve_diagram_asset(asset_name: str) -> Response:
 
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+app.mount("/uploads", StaticFiles(directory=str(UPLOAD_DIR)), name="uploads")
 
 
 @app.get("/")

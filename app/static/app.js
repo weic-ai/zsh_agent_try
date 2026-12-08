@@ -230,18 +230,95 @@ function renderTrace(trace) {
   }).join("");
 }
 
-function appendUserBubble(text) {
+function appendUserBubble(text, images = []) {
   const wb = document.getElementById("welcomeBox");
   if (wb) wb.remove();
   const row = document.createElement("div");
   row.className = "msg-row user";
+  const imgs = images.length
+    ? `<div class="msg-images">${images.map((u) => `<img src="${escapeHtml(u)}" />`).join("")}</div>`
+    : "";
   row.innerHTML = `
     <div class="msg-meta">你</div>
+    ${imgs}
     <div class="msg-bubble">${escapeHtml(text)}</div>
   `;
   elChatStream.appendChild(row);
   elChatStream.scrollTop = elChatStream.scrollHeight;
 }
+
+// ---------------- 附件上传：点击 / 拖拽 / 粘贴 ----------------
+let pendingAttachments = []; // [{file_id, kind, url, filename}]
+const elAttachBar = document.getElementById("attachBar");
+const elFileInput = document.getElementById("fileInput");
+const elDropZone = document.getElementById("dropZone");
+
+function renderAttachBar() {
+  if (!pendingAttachments.length) {
+    elAttachBar.classList.add("hidden");
+    elAttachBar.innerHTML = "";
+    return;
+  }
+  elAttachBar.classList.remove("hidden");
+  elAttachBar.innerHTML = pendingAttachments.map((a, i) => `
+    <div class="attach-chip ${a.uploading ? "uploading" : ""}">
+      ${a.kind === "image" && a.url ? `<img src="${escapeHtml(a.url)}" />` : "📄"}
+      <span>${escapeHtml(a.filename)}${a.uploading ? " 上传中..." : a.kind === "image" ? " (将随消息发给视觉模型)" : ` ✓ 已入库 ${a.added_chunks || 0} 块`}</span>
+      <span class="x" data-idx="${i}">✕</span>
+    </div>
+  `).join("");
+}
+
+async function uploadFiles(fileList) {
+  for (const f of fileList) {
+    const isImage = f.type.startsWith("image/");
+    const item = { filename: f.name || "pasted.png", kind: isImage ? "image" : "document", uploading: true, url: isImage ? URL.createObjectURL(f) : "" };
+    pendingAttachments.push(item);
+    renderAttachBar();
+    const fd = new FormData();
+    fd.append("file", f, item.filename);
+    // 图片默认仅作为对话附件（不入库，更快）；文档默认入库
+    fd.append("ingest", isImage ? "false" : "true");
+    try {
+      const res = await fetch("/api/upload", { method: "POST", body: fd });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "上传失败");
+      Object.assign(item, data, { uploading: false });
+      if (data.kind === "document") refreshStatus();
+    } catch (err) {
+      pendingAttachments = pendingAttachments.filter((a) => a !== item);
+      alert(`${item.filename}: ${err.message}`);
+    }
+    renderAttachBar();
+  }
+}
+
+document.getElementById("btnAttach").addEventListener("click", () => elFileInput.click());
+elFileInput.addEventListener("change", () => {
+  uploadFiles([...elFileInput.files]);
+  elFileInput.value = "";
+});
+elAttachBar.addEventListener("click", (e) => {
+  const idx = e.target.getAttribute("data-idx");
+  if (idx !== null) {
+    pendingAttachments.splice(Number(idx), 1);
+    renderAttachBar();
+  }
+});
+elDropZone.addEventListener("dragover", (e) => { e.preventDefault(); elDropZone.classList.add("drag-over"); });
+elDropZone.addEventListener("dragleave", () => elDropZone.classList.remove("drag-over"));
+elDropZone.addEventListener("drop", (e) => {
+  e.preventDefault();
+  elDropZone.classList.remove("drag-over");
+  if (e.dataTransfer.files.length) uploadFiles([...e.dataTransfer.files]);
+});
+elQueryInput.addEventListener("paste", (e) => {
+  const files = [...(e.clipboardData?.files || [])];
+  if (files.length) {
+    e.preventDefault();
+    uploadFiles(files);
+  }
+});
 
 function createAssistantPlaceholder() {
   const row = document.createElement("div");
@@ -260,7 +337,15 @@ function createAssistantPlaceholder() {
 }
 
 async function sendMessage() {
-  const query = elQueryInput.value.trim();
+  let query = elQueryInput.value.trim();
+  if (pendingAttachments.some((a) => a.uploading)) {
+    alert("附件还在上传中，请稍等");
+    return;
+  }
+  const imageAtts = pendingAttachments.filter((a) => a.kind === "image" && a.file_id);
+  const docAtts = pendingAttachments.filter((a) => a.kind === "document");
+  if (!query && imageAtts.length) query = "请详细描述这张图片的内容，并识别图中的文字。";
+  if (!query && docAtts.length) query = `请总结一下我刚上传的文档《${docAtts[0].filename}》的核心内容`;
   if (!query) {
     elQueryInput.focus();
     return;
@@ -268,7 +353,11 @@ async function sendMessage() {
 
   elQueryInput.value = "";
   resetDagUI();
-  appendUserBubble(query);
+  appendUserBubble(query, imageAtts.map((a) => a.url));
+  const attachmentIds = imageAtts.map((a) => a.file_id);
+  const forceMode = docAtts.length && currentAgentMode === "auto" ? "research" : currentAgentMode;
+  pendingAttachments = [];
+  renderAttachBar();
   const assistantUI = createAssistantPlaceholder();
 
   elBtnRun.disabled = true;
@@ -280,10 +369,11 @@ async function sendMessage() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         query,
-        agent_mode: currentAgentMode,
+        agent_mode: forceMode,
         retrieval_mode: elRetrievalMode.value,
         max_iterations: 2,
         history: chatHistory.slice(-12),
+        attachments: attachmentIds,
       }),
     });
 
@@ -328,7 +418,8 @@ function handleStreamEvent(ev, userQuery, ui) {
     const toolsHtml = (ev.used_tools || [])
       .map((t) => `<span class="tool-call-badge">🛠 已调用工具: ${escapeHtml(t.name)}</span>`)
       .join("");
-    ui.meta.innerHTML = `<span class="route-tag chat">💬 日常对话 Agent</span>${toolsHtml}`;
+    const routeLabel = ev.route === "vision" ? "👁 多模态视觉理解" : "💬 日常对话 Agent";
+    ui.meta.innerHTML = `<span class="route-tag chat">${routeLabel}</span>${toolsHtml}`;
     ui.bubble.innerHTML = renderMarkdown(ev.reply_markdown);
     renderTrace(ev.trace);
 
