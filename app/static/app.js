@@ -1,5 +1,8 @@
 const NODES = ["planner", "executor", "critic", "reporter"];
 
+let currentAgentMode = "auto";
+let chatHistory = []; // [{ role: "user"|"assistant", content: "..." }]
+
 const elEngineBadge = document.getElementById("engineBadge");
 const elKbBadge = document.getElementById("kbBadge");
 const elQueryInput = document.getElementById("queryInput");
@@ -7,8 +10,8 @@ const elRetrievalMode = document.getElementById("retrievalMode");
 const elBtnRun = document.getElementById("btnRun");
 const elGraphStatusText = document.getElementById("graphStatusText");
 const elSubQueryBox = document.getElementById("subQueryBox");
-const elReportContainer = document.getElementById("reportContainer");
-const elVerifyBadges = document.getElementById("verifyBadges");
+const elChatStream = document.getElementById("chatStream");
+const elMemoryTag = document.getElementById("memoryTag");
 const elTextEvidenceList = document.getElementById("textEvidenceList");
 const elImageEvidenceList = document.getElementById("imageEvidenceList");
 const elDocCountBadge = document.getElementById("docCountBadge");
@@ -40,6 +43,8 @@ function renderMarkdown(md) {
   const html = [];
   let inUl = false;
   let inOl = false;
+  let inCode = false;
+  let codeBuf = [];
   let tableRows = [];
 
   const flushTable = () => {
@@ -68,6 +73,23 @@ function renderMarkdown(md) {
   };
 
   for (const raw of lines) {
+    if (raw.trim().startsWith("```")) {
+      if (!inCode) {
+        closeBlocks();
+        inCode = true;
+        codeBuf = [];
+      } else {
+        html.push(`<pre class="code-block"><code>${escapeHtml(codeBuf.join("\n"))}</code></pre>`);
+        inCode = false;
+        codeBuf = [];
+      }
+      continue;
+    }
+    if (inCode) {
+      codeBuf.push(raw);
+      continue;
+    }
+
     const line = raw.trim();
     if (!line) {
       closeBlocks();
@@ -112,8 +134,16 @@ function renderMarkdown(md) {
       html.push(`<p>${formatInline(line)}</p>`);
     }
   }
+  if (inCode && codeBuf.length) {
+    html.push(`<pre class="code-block"><code>${escapeHtml(codeBuf.join("\n"))}</code></pre>`);
+  }
   closeBlocks();
   return html.join("\n");
+}
+
+function updateMemoryCounter() {
+  const turns = Math.floor(chatHistory.length / 2);
+  elMemoryTag.textContent = `上下文记忆: ${turns} 轮`;
 }
 
 async function refreshStatus() {
@@ -144,7 +174,6 @@ function resetDagUI() {
   }
   elSubQueryBox.classList.add("hidden");
   elSubQueryBox.innerHTML = "";
-  elVerifyBadges.innerHTML = "";
 }
 
 function renderEvidences(textEvs, imgEvs) {
@@ -201,27 +230,60 @@ function renderTrace(trace) {
   }).join("");
 }
 
-async function runResearch() {
+function appendUserBubble(text) {
+  const wb = document.getElementById("welcomeBox");
+  if (wb) wb.remove();
+  const row = document.createElement("div");
+  row.className = "msg-row user";
+  row.innerHTML = `
+    <div class="msg-meta">你</div>
+    <div class="msg-bubble">${escapeHtml(text)}</div>
+  `;
+  elChatStream.appendChild(row);
+  elChatStream.scrollTop = elChatStream.scrollHeight;
+}
+
+function createAssistantPlaceholder() {
+  const row = document.createElement("div");
+  row.className = "msg-row assistant";
+  const meta = document.createElement("div");
+  meta.className = "msg-meta";
+  meta.innerHTML = `<span>DeepSight Agent</span><span class="muted-text">正在思考与路由...</span>`;
+  const bubble = document.createElement("div");
+  bubble.className = "msg-bubble md-content";
+  bubble.innerHTML = `<span class="muted-text">处理中...</span>`;
+  row.appendChild(meta);
+  row.appendChild(bubble);
+  elChatStream.appendChild(row);
+  elChatStream.scrollTop = elChatStream.scrollHeight;
+  return { row, meta, bubble };
+}
+
+async function sendMessage() {
   const query = elQueryInput.value.trim();
   if (!query) {
     elQueryInput.focus();
     return;
   }
 
+  elQueryInput.value = "";
   resetDagUI();
+  appendUserBubble(query);
+  const assistantUI = createAssistantPlaceholder();
+
   elBtnRun.disabled = true;
-  elBtnRun.textContent = "深度研究中...";
-  elGraphStatusText.textContent = "StateGraph 正在流式执行...";
-  elReportContainer.innerHTML = `<div class="empty-hint">正在拆解研究子问题并执行 BM25 + 稠密向量双路召回...</div>`;
+  elBtnRun.textContent = "生成中...";
 
   try {
-    const resp = await fetch("/api/research/stream", {
+    const resp = await fetch("/api/agent/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         query,
+        agent_mode: currentAgentMode,
         retrieval_mode: elRetrievalMode.value,
         max_iterations: 2,
+        history: chatHistory.slice(-12),
       }),
     });
 
@@ -240,25 +302,47 @@ async function runResearch() {
         const line = block.trim();
         if (!line.startsWith("data:")) continue;
         const payload = JSON.parse(line.slice(5).trim());
-        handleStreamEvent(payload);
+        handleStreamEvent(payload, query, assistantUI);
       }
     }
   } catch (err) {
-    elReportContainer.innerHTML = `<div class="empty-hint">请求异常: ${escapeHtml(err.message)}</div>`;
+    assistantUI.bubble.innerHTML = `<span class="muted-text">请求异常: ${escapeHtml(err.message)}</span>`;
   } finally {
     elBtnRun.disabled = false;
-    elBtnRun.textContent = "开始深度研究";
+    elBtnRun.textContent = "发送消息";
+    elChatStream.scrollTop = elChatStream.scrollHeight;
   }
 }
 
-function handleStreamEvent(ev) {
-  if (ev.type === "node_start") {
+function handleStreamEvent(ev, userQuery, ui) {
+  if (ev.type === "route_decision") {
+    elGraphStatusText.textContent = ev.reason;
+    if (ev.route === "chat") {
+      ui.meta.innerHTML = `<span class="route-tag chat">💬 日常对话 Agent</span><span class="muted-text">${escapeHtml(ev.reason)}</span>`;
+      ui.bubble.innerHTML = `<span class="muted-text">正在结合上下文与日常工具生成回复...</span>`;
+    } else {
+      ui.meta.innerHTML = `<span class="route-tag research">🔬 StateGraph 深度研究</span><span class="muted-text">${escapeHtml(ev.reason)}</span>`;
+      ui.bubble.innerHTML = `<span class="muted-text">正在启动四节点有向图状态机检索知识库...</span>`;
+    }
+  } else if (ev.type === "chat_reply") {
+    const toolsHtml = (ev.used_tools || [])
+      .map((t) => `<span class="tool-call-badge">🛠 已调用工具: ${escapeHtml(t.name)}</span>`)
+      .join("");
+    ui.meta.innerHTML = `<span class="route-tag chat">💬 日常对话 Agent</span>${toolsHtml}`;
+    ui.bubble.innerHTML = renderMarkdown(ev.reply_markdown);
+    renderTrace(ev.trace);
+
+    chatHistory.push({ role: "user", content: userQuery });
+    chatHistory.push({ role: "assistant", content: ev.reply_markdown });
+    updateMemoryCounter();
+  } else if (ev.type === "node_start") {
     const nodeEl = document.getElementById(`node-${ev.node}`);
     if (nodeEl) {
       nodeEl.classList.remove("done");
       nodeEl.classList.add("running");
     }
-    elGraphStatusText.textContent = `Step ${ev.step_index}: 正在执行节点 [${ev.node.toUpperCase()}]`;
+    elGraphStatusText.textContent = `Step ${ev.step_index}: 正在执行状态机节点 [${ev.node.toUpperCase()}]`;
+    ui.bubble.innerHTML = `<span class="muted-text">状态机运行中 -> 当前节点: <strong>${escapeHtml(ev.node.toUpperCase())}</strong> ...</span>`;
   } else if (ev.type === "node_end") {
     const nodeEl = document.getElementById(`node-${ev.node}`);
     if (nodeEl) {
@@ -280,24 +364,44 @@ function handleStreamEvent(ev) {
       renderEvidences(ev.text_evidences || [], ev.image_evidences || []);
     }
   } else if (ev.type === "final_report") {
-    elGraphStatusText.textContent = "全部状态机节点执行完毕 · 引用校验通过";
-    elReportContainer.innerHTML = renderMarkdown(ev.report_markdown);
-    renderEvidences(ev.text_evidences || [], ev.image_evidences || []);
-    renderTrace(ev.trace);
-
     const vCount = (ev.verified_citations || []).length;
     const hCount = (ev.hallucinated_citations || []).length;
-    elVerifyBadges.innerHTML = `
+    elGraphStatusText.textContent = "StateGraph 全部节点执行完毕 · 引用校验通过";
+    ui.meta.innerHTML = `
+      <span class="route-tag research">🔬 深度研究报告</span>
       <span class="v-badge v-ok">已核验真实引用 ${vCount} 处</span>
       <span class="v-badge ${hCount > 0 ? "v-warn" : "v-ok"}">拦截幻觉引用 ${hCount} 处</span>
     `;
+    ui.bubble.innerHTML = renderMarkdown(ev.report_markdown);
+    renderEvidences(ev.text_evidences || [], ev.image_evidences || []);
+    renderTrace(ev.trace);
+
+    chatHistory.push({ role: "user", content: userQuery });
+    chatHistory.push({ role: "assistant", content: ev.report_markdown });
+    updateMemoryCounter();
   } else if (ev.type === "error") {
-    elGraphStatusText.textContent = "执行出错";
-    elReportContainer.innerHTML = `<div class="empty-hint">服务端报错：${escapeHtml(ev.message)}</div>`;
+    ui.bubble.innerHTML = `<span class="muted-text">服务端报错：${escapeHtml(ev.message)}</span>`;
   }
 }
 
-// 点击报告中的 [DOC-xxx] / [IMG-xxx] 角标联动高亮右侧卡片
+// 模式胶囊切换
+document.querySelectorAll(".mode-pill").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".mode-pill").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    currentAgentMode = btn.getAttribute("data-mode");
+  });
+});
+
+// 清空对话记忆
+document.getElementById("btnClearChat").addEventListener("click", () => {
+  chatHistory = [];
+  updateMemoryCounter();
+  resetDagUI();
+  elChatStream.innerHTML = `<div class="welcome-box" id="welcomeBox">已清空多轮对话记忆，随时开始新话题！</div>`;
+});
+
+// 点击报告角标高亮右侧证据卡片
 document.addEventListener("click", (e) => {
   const pill = e.target.closest(".cite-pill");
   if (pill) {
@@ -321,15 +425,15 @@ document.addEventListener("click", (e) => {
 document.querySelectorAll(".chip").forEach((chip) => {
   chip.addEventListener("click", () => {
     elQueryInput.value = chip.getAttribute("data-q");
-    runResearch();
+    sendMessage();
   });
 });
 
-elBtnRun.addEventListener("click", runResearch);
+elBtnRun.addEventListener("click", sendMessage);
 elQueryInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
-    runResearch();
+    sendMessage();
   }
 });
 

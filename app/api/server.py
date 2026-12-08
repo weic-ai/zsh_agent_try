@@ -1,4 +1,4 @@
-"""DeepSight Stage 5：FastAPI + SSE 实时流式后端服务.
+"""DeepSight Stage 5：FastAPI + SSE 实时流式后端服务（支持智能意图路由：日常多轮对话 + 知识库深度研究）.
 
 支持本地一键启动与云端容器化公网部署（Hugging Face Spaces / Render / Docker 通用）。
 """
@@ -16,6 +16,7 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from app.agent.chat_agent import GeneralChatAgent, IntentRouter
 from app.agent.deep_research import DeepResearchAgent
 from app.api.assets import SVG_ASSETS
 from app.core.config import LLMConfig
@@ -29,10 +30,17 @@ ROOT_DIR = Path(__file__).resolve().parents[2]
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
 
-class ResearchRequest(BaseModel):
-    query: str = Field(..., min_length=2, max_length=600, description="用户研究问题")
+class ChatTurnItem(BaseModel):
+    role: str = Field(..., pattern="^(user|assistant)$")
+    content: str = Field(..., max_length=12000)
+
+
+class AgentStreamRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=2000, description="用户输入消息")
+    agent_mode: str = Field(default="auto", pattern="^(auto|chat|research)$")
     retrieval_mode: str = Field(default="hybrid", pattern="^(hybrid|bm25|vector)$")
     max_iterations: int = Field(default=2, ge=1, le=4)
+    history: list[ChatTurnItem] = Field(default_factory=list)
 
 
 class DocumentIngestRequest(BaseModel):
@@ -46,7 +54,7 @@ class ApiKeyUpdateRequest(BaseModel):
 
 
 class DeepSightRuntime:
-    """管理全局检索引擎、自定义文档与状态机实例."""
+    """管理全局检索引擎、自定义文档、日常对话 Agent 与深度研究状态机实例."""
 
     def __init__(self) -> None:
         self.chunker = SemanticChunker(chunk_size=260, chunk_overlap=50)
@@ -54,6 +62,7 @@ class DeepSightRuntime:
         self.llm_client = AsyncLLMClient()
         self.retriever = HybridMultimodalRetriever(llm_client=self.llm_client, rrf_k=60)
         self.agent = DeepResearchAgent(llm_client=self.llm_client, retriever=self.retriever)
+        self.chat_agent = GeneralChatAgent(llm_client=self.llm_client, retriever=self.retriever)
         self._initialized = False
 
     async def ensure_ready(self) -> None:
@@ -67,11 +76,12 @@ class DeepSightRuntime:
         all_chunks = build_seed_chunks(self.chunker) + self.custom_chunks
         await self.retriever.index_chunks(all_chunks)
         self.agent = DeepResearchAgent(llm_client=self.llm_client, retriever=self.retriever)
+        self.chat_agent = GeneralChatAgent(llm_client=self.llm_client, retriever=self.retriever)
         self._initialized = True
 
 
 runtime = DeepSightRuntime()
-app = FastAPI(title="DeepSight Multimodal Deep Research Agent", version="1.0.0")
+app = FastAPI(title="DeepSight Multimodal Conversational & Deep Research Agent", version="1.2.0")
 
 
 @app.on_event("startup")
@@ -157,15 +167,45 @@ async def update_api_key(req: ApiKeyUpdateRequest) -> dict:
     }
 
 
+@app.post("/api/agent/stream")
 @app.post("/api/research/stream")
-async def stream_research(req: ResearchRequest) -> StreamingResponse:
+async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
+    """统一 SSE 流式入口：根据意图自动路由至『日常多轮对话 Agent』或『StateGraph 深度研究引擎』."""
     await runtime.ensure_ready()
 
     async def _event_gen() -> AsyncIterator[str]:
         tracer = TraceCollector()
-        runtime.agent.max_iterations = req.max_iterations
-        final_state = None
         try:
+            with tracer.start_span("router:intent_classify", kind="node", requested_mode=req.agent_mode):
+                route, route_reason = IntentRouter.decide_route(
+                    query=req.query,
+                    retriever=runtime.retriever,
+                    requested_mode=req.agent_mode,
+                )
+
+            yield f"data: {json.dumps({'type': 'route_decision', 'route': route, 'reason': route_reason}, ensure_ascii=False)}\n\n"
+
+            if route == "chat":
+                hist_dicts = [{"role": h.role, "content": h.content} for h in req.history]
+                chat_res = await runtime.chat_agent.chat_turn(
+                    user_message=req.query.strip(),
+                    history=hist_dicts,
+                    tracer=tracer,
+                )
+                done_chat = {
+                    "type": "chat_reply",
+                    "route": "chat",
+                    "route_reason": route_reason,
+                    "reply_markdown": chat_res["reply"],
+                    "used_tools": chat_res["used_tools"],
+                    "trace": tracer.summary(),
+                }
+                yield f"data: {json.dumps(done_chat, ensure_ascii=False)}\n\n"
+                return
+
+            # route == "research"：走四节点 StateGraph 深度知识库研究流
+            runtime.agent.max_iterations = req.max_iterations
+            final_state = None
             async for ev, state in runtime.agent.research_stream(
                 query=req.query.strip(),
                 retrieval_mode=req.retrieval_mode,
@@ -192,6 +232,8 @@ async def stream_research(req: ResearchRequest) -> StreamingResponse:
             if final_state is not None:
                 done_payload = {
                     "type": "final_report",
+                    "route": "research",
+                    "route_reason": route_reason,
                     "report_markdown": final_state.report_markdown,
                     "verified_citations": final_state.verified_citations,
                     "hallucinated_citations": final_state.hallucinated_citations,
