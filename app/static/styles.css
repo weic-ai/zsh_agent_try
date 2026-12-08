@@ -410,6 +410,36 @@ textarea:focus {
   font-size: 12.5px;
 }
 
+.report-body hr {
+  border: none;
+  border-top: 1px solid #1e293b;
+  margin: 16px 0;
+}
+
+.table-wrap {
+  overflow-x: auto;
+  margin: 12px 0;
+}
+
+.report-body table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.report-body th,
+.report-body td {
+  border: 1px solid #24334f;
+  padding: 8px 11px;
+  text-align: left;
+}
+
+.report-body th {
+  background: #13203b;
+  color: #bae6fd;
+  font-weight: 600;
+}
+
 .cite-pill {
   display: inline-block;
   background: rgba(56, 189, 248, 0.16);

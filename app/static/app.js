@@ -40,29 +40,64 @@ function renderMarkdown(md) {
   const html = [];
   let inUl = false;
   let inOl = false;
+  let tableRows = [];
 
-  const closeLists = () => {
+  const flushTable = () => {
+    if (!tableRows.length) return;
+    const rows = tableRows.filter((r) => !/^\|?[\s:-]+\|[\s|:-]*$/.test(r));
+    if (rows.length) {
+      let t = '<div class="table-wrap"><table>';
+      rows.forEach((row, idx) => {
+        const cells = row.replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+        const tag = idx === 0 ? "th" : "td";
+        t += idx === 0 ? "<thead><tr>" : (idx === 1 ? "<tbody><tr>" : "<tr>");
+        cells.forEach((c) => { t += `<${tag}>${formatInline(c)}</${tag}>`; });
+        t += idx === 0 ? "</tr></thead>" : "</tr>";
+      });
+      if (rows.length > 1) t += "</tbody>";
+      t += "</table></div>";
+      html.push(t);
+    }
+    tableRows = [];
+  };
+
+  const closeBlocks = () => {
     if (inUl) { html.push("</ul>"); inUl = false; }
     if (inOl) { html.push("</ol>"); inOl = false; }
+    flushTable();
   };
 
   for (const raw of lines) {
     const line = raw.trim();
     if (!line) {
-      closeLists();
+      closeBlocks();
       continue;
     }
-    if (line.startsWith("### ")) {
-      closeLists();
-      html.push(`<h3>${formatInline(line.slice(4))}</h3>`);
-    } else if (line.startsWith("#### ")) {
-      closeLists();
-      html.push(`<h4>${formatInline(line.slice(5))}</h4>`);
+    if (line.startsWith("|") && line.endsWith("|")) {
+      if (inUl) { html.push("</ul>"); inUl = false; }
+      if (inOl) { html.push("</ol>"); inOl = false; }
+      tableRows.push(line);
+      continue;
+    }
+    flushTable();
+
+    if (/^---+$/.test(line)) {
+      closeBlocks();
+      html.push("<hr/>");
+    } else if (line.startsWith("# ")) {
+      closeBlocks();
+      html.push(`<h3>${formatInline(line.slice(2))}</h3>`);
     } else if (line.startsWith("## ")) {
-      closeLists();
+      closeBlocks();
       html.push(`<h3>${formatInline(line.slice(3))}</h3>`);
+    } else if (line.startsWith("### ")) {
+      closeBlocks();
+      html.push(`<h4>${formatInline(line.slice(4))}</h4>`);
+    } else if (line.startsWith("#### ")) {
+      closeBlocks();
+      html.push(`<h4>${formatInline(line.slice(5))}</h4>`);
     } else if (line.startsWith("> ")) {
-      closeLists();
+      closeBlocks();
       html.push(`<blockquote>${formatInline(line.slice(2))}</blockquote>`);
     } else if (/^[-*]\s+/.test(line)) {
       if (inOl) { html.push("</ol>"); inOl = false; }
@@ -73,11 +108,11 @@ function renderMarkdown(md) {
       if (!inOl) { html.push("<ol>"); inOl = true; }
       html.push(`<li>${formatInline(line.replace(/^\d+\.\s+/, ""))}</li>`);
     } else {
-      closeLists();
+      closeBlocks();
       html.push(`<p>${formatInline(line)}</p>`);
     }
   }
-  closeLists();
+  closeBlocks();
   return html.join("\n");
 }
 
