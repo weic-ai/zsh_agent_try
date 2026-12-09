@@ -5,15 +5,20 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import hmac
 import json
+import logging
 import os
 import time
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import AsyncIterator
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -35,6 +40,9 @@ UPLOAD_DIR = DATA_DIR / "uploads"
 KB_STATE_PATH = DATA_DIR / "kb_state.json"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
+ACCESS_TOKEN_ENV = "DEEPSIGHT_ACCESS_TOKEN"
+SESSION_COOKIE = "deepsight_session"
+logger = logging.getLogger("deepsight.api")
 # file_id -> {"filename", "kind", "path", "data_uri"(图片), "doc_id", "chunk_id"(图片)}
 UPLOAD_REGISTRY: dict[str, dict] = {}
 
@@ -156,7 +164,145 @@ class DeepSightRuntime:
         self._initialized = True
 
 
+# 确保 .env 中的访问令牌/限流配置在读取前已加载（不覆盖已有环境变量）
+LLMConfig._load_local_dotenv()
 runtime = DeepSightRuntime()
+
+
+def _access_token() -> str:
+    return os.getenv(ACCESS_TOKEN_ENV, "").strip()
+
+
+def _session_token(token: str) -> str:
+    return hmac.new(token.encode("utf-8"), b"deepsight-session-v1", hashlib.sha256).hexdigest()
+
+
+def _secure_compare(value: str, expected: str) -> bool:
+    # compare_digest 对非 ASCII str 会抛异常，统一按 UTF-8 字节比较
+    return hmac.compare_digest(value.encode("utf-8"), expected.encode("utf-8"))
+
+
+def _is_https(request: Request) -> bool:
+    if request.url.scheme == "https":
+        return True
+    if _trust_proxy():
+        proto = request.headers.get("x-forwarded-proto", "").split(",")[-1].strip().lower()
+        return proto == "https"
+    return False
+
+
+def _trust_proxy() -> bool:
+    return os.getenv("DEEPSIGHT_TRUST_PROXY", "").strip() == "1"
+
+
+def _is_loopback(request: Request) -> bool:
+    # 只要请求带有代理头，就说明可能来自公网入口，不能按本机请求放行
+    if any(h in request.headers for h in ("x-forwarded-for", "x-real-ip", "forwarded")):
+        return False
+    host = (request.client.host if request.client else "") or ""
+    return host in {"127.0.0.1", "::1", "localhost"}
+
+
+def _has_valid_credential(request: Request) -> bool:
+    token = _access_token()
+    if not token:
+        return False
+    auth = request.headers.get("authorization", "").strip()
+    if auth.lower().startswith("bearer ") and _secure_compare(auth[7:].strip(), token):
+        return True
+    header_token = request.headers.get("x-access-token", "").strip()
+    if header_token and _secure_compare(header_token, token):
+        return True
+    cookie = request.cookies.get(SESSION_COOKIE, "")
+    return bool(cookie) and _secure_compare(cookie, _session_token(token))
+
+
+def _allow_key_update() -> bool:
+    explicit = os.getenv("DEEPSIGHT_ALLOW_KEY_UPDATE")
+    if explicit is not None:
+        return explicit.strip() == "1"
+    return os.getenv("DEEPSIGHT_PUBLIC_DEMO") != "1"
+
+
+def _client_ip(request: Request) -> str:
+    # 仅当显式声明位于可信反向代理之后才读取代理头；
+    # 取最后一跳，避免客户端伪造 X-Forwarded-For 绕过限流。
+    if _trust_proxy():
+        forwarded = request.headers.get("x-forwarded-for", "")
+        if forwarded:
+            return forwarded.split(",")[-1].strip() or "unknown"
+        real_ip = request.headers.get("x-real-ip", "").strip()
+        if real_ip:
+            return real_ip
+    elif any(h in request.headers for h in ("x-forwarded-for", "x-real-ip", "forwarded")):
+        # 未声明可信代理却收到代理头：归入同一桶，避免伪造头绕过限流
+        return "untrusted-proxy"
+    return (request.client.host if request.client else "") or "unknown"
+
+
+_RATE_BUCKETS: dict[str, deque[float]] = {}
+
+
+def _rate_limit_response(request: Request) -> JSONResponse | None:
+    method = request.method.upper()
+    path = request.url.path
+    policy: tuple[int, int] | None = None
+    if path in ("/api/auth/login", "/api/auth/logout"):
+        policy = (6, 60)
+    elif path in ("/api/agent/stream", "/api/research/stream"):
+        policy = (int(os.getenv("DEEPSIGHT_LLM_RATE_LIMIT", "20")), 60)
+    elif path == "/api/upload" and method in ("POST", "PUT"):
+        policy = (int(os.getenv("DEEPSIGHT_UPLOAD_RATE_LIMIT", "10")), 60)
+    elif method in ("POST", "PUT", "DELETE") and path.startswith("/api/"):
+        policy = (int(os.getenv("DEEPSIGHT_WRITE_RATE_LIMIT", "40")), 60)
+    if policy is None:
+        return None
+
+    max_calls, window = policy
+    now = time.monotonic()
+    key = f"{path}:{_client_ip(request)}"
+    bucket = _RATE_BUCKETS.setdefault(key, deque())
+    while bucket and now - bucket[0] > window:
+        bucket.popleft()
+    if len(bucket) >= max_calls:
+        retry_after = max(1, int(window - (now - bucket[0])))
+        return JSONResponse(
+            {"detail": f"请求过于频繁，请 {retry_after} 秒后重试"},
+            status_code=429,
+            headers={"Retry-After": str(retry_after)},
+        )
+    bucket.append(now)
+    if len(_RATE_BUCKETS) > 4096:
+        stale_before = now - 120
+        for stale_key, stamps in list(_RATE_BUCKETS.items()):
+            if not stamps or stamps[-1] < stale_before:
+                _RATE_BUCKETS.pop(stale_key, None)
+    return None
+
+
+def _apply_security_headers(response: Response, path: str, https: bool = False) -> None:
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+        "script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'",
+    )
+    if path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    if https:
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
+
+
+async def _read_upload_limited(file: UploadFile) -> bytes:
+    if file.size is not None and file.size > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="文件超过 15MB 上限")
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="文件超过 15MB 上限")
+    return data
 
 
 def _remove_upload_chunks(file_id: str, entry: dict) -> int:
@@ -185,12 +331,130 @@ def _delete_upload_file(entry: dict) -> None:
         pass
 
 
-app = FastAPI(title="DeepSight Multimodal Conversational & Deep Research Agent", version="1.2.0")
+_docs_enabled = os.getenv(
+    "DEEPSIGHT_ENABLE_DOCS",
+    "0" if os.getenv("DEEPSIGHT_PUBLIC_DEMO") == "1" else "1",
+).strip() == "1"
+app = FastAPI(
+    title="DeepSight Multimodal Conversational & Deep Research Agent",
+    version="1.2.0",
+    docs_url="/docs" if _docs_enabled else None,
+    redoc_url="/redoc" if _docs_enabled else None,
+    openapi_url="/openapi.json" if _docs_enabled else None,
+)
 
+
+_PUBLIC_API_PATHS = {"/api/health", "/api/auth/config", "/api/auth/login", "/api/auth/logout"}
+
+
+def _body_too_large(request: Request, path: str) -> bool:
+    if request.method.upper() not in ("POST", "PUT", "PATCH") or not path.startswith("/api/"):
+        return False
+    limit = 17 * 1024 * 1024 if path.startswith("/api/upload") else 2 * 1024 * 1024
+    try:
+        length = int(request.headers.get("content-length", "0"))
+    except ValueError:
+        return True
+    return length > limit
+
+
+@app.middleware("http")
+async def _security_middleware(request: Request, call_next):
+    path = request.url.path
+    https = _is_https(request)
+
+    if _body_too_large(request, path):
+        denied = JSONResponse({"detail": "请求体过大"}, status_code=413)
+        _apply_security_headers(denied, path, https)
+        return denied
+
+    if path in _PUBLIC_API_PATHS:
+        limited = _rate_limit_response(request)
+        if limited is not None:
+            _apply_security_headers(limited, path, https)
+            return limited
+        response = await call_next(request)
+        _apply_security_headers(response, path, https)
+        return response
+
+    protected = (
+        path.startswith("/api/")
+        or path == "/uploads"
+        or path.startswith("/uploads/")
+        or path in {"/docs", "/redoc", "/openapi.json"}
+    )
+    if protected:
+        token = _access_token()
+        if token:
+            if not _has_valid_credential(request):
+                denied = JSONResponse({"detail": "未授权：请先登录或提供访问令牌"}, status_code=401)
+                _apply_security_headers(denied, path, https)
+                return denied
+        elif not _is_loopback(request):
+            denied = JSONResponse(
+                {"detail": "服务端未配置 DEEPSIGHT_ACCESS_TOKEN，已拒绝远程请求"},
+                status_code=403,
+            )
+            _apply_security_headers(denied, path, https)
+            return denied
+        limited = _rate_limit_response(request)
+        if limited is not None:
+            _apply_security_headers(limited, path, https)
+            return limited
+
+    response = await call_next(request)
+    _apply_security_headers(response, path, https)
+    return response
 
 @app.on_event("startup")
 async def _on_startup() -> None:
+    token = _access_token()
+    if token and len(token) < 16:
+        logger.warning("DEEPSIGHT_ACCESS_TOKEN 过短，建议使用至少 32 位随机字符串")
     await runtime.ensure_ready()
+
+
+class AuthLoginRequest(BaseModel):
+    token: str = Field(..., min_length=1, max_length=512)
+
+
+@app.get("/api/health")
+async def health() -> dict:
+    return {"ok": True}
+
+
+@app.get("/api/auth/config")
+async def auth_config() -> dict:
+    token_configured = bool(_access_token())
+    return {"auth_required": token_configured, "token_configured": token_configured}
+
+
+@app.post("/api/auth/login")
+async def auth_login(req: AuthLoginRequest, request: Request) -> Response:
+    token = _access_token()
+    if not token:
+        raise HTTPException(status_code=400, detail="服务端未配置 DEEPSIGHT_ACCESS_TOKEN")
+    if not _secure_compare(req.token.strip(), token):
+        await asyncio.sleep(0.35)
+        raise HTTPException(status_code=401, detail="访问令牌错误")
+    response = JSONResponse({"ok": True})
+    response.set_cookie(
+        SESSION_COOKIE,
+        _session_token(token),
+        max_age=7 * 24 * 3600,
+        httponly=True,
+        samesite="lax",
+        secure=_is_https(request),
+        path="/",
+    )
+    return response
+
+
+@app.post("/api/auth/logout")
+async def auth_logout() -> Response:
+    response = JSONResponse({"ok": True})
+    response.delete_cookie(SESSION_COOKIE, path="/")
+    return response
 
 
 @app.get("/api/status")
@@ -205,6 +469,8 @@ async def get_status() -> dict:
         "embedding_model": cfg.embedding_model,
         "is_live_llm": cfg.provider != "mock",
         "public_demo_locked": os.getenv("DEEPSIGHT_PUBLIC_DEMO") == "1",
+        "allow_key_update": _allow_key_update(),
+        "auth_required": bool(_access_token()),
         "total_chunks": len(runtime.retriever.chunks),
         "text_chunk_count": len(text_chunks),
         "image_chunk_count": len(img_chunks),
@@ -261,9 +527,7 @@ async def upload_file(
     ext = Path(filename).suffix.lower()
     if ext not in SUPPORTED_EXTS:
         raise HTTPException(status_code=400, detail=f"不支持的文件类型 {ext}，支持: {', '.join(sorted(SUPPORTED_EXTS))}")
-    data = await file.read()
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="文件超过 15MB 上限")
+    data = await _read_upload_limited(file)
 
     file_id = uuid.uuid4().hex[:10]
     saved_name = f"{file_id}{ext}"
@@ -308,7 +572,9 @@ async def upload_file(
     try:
         text = extract_text(data, filename).strip()
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"文件解析失败: {exc}") from exc
+        logger.exception("file parse failed filename=%s", filename)
+        detail = f"文件解析失败: {exc}" if os.getenv("DEEPSIGHT_DEBUG") == "1" else "文件解析失败，请检查文件格式后重试"
+        raise HTTPException(status_code=400, detail=detail) from exc
     if len(text) < 5:
         raise HTTPException(status_code=400, detail="未能从文件中抽取到有效文字（扫描版 PDF 请转为图片上传）")
     doc_id = f"USR-{file_id[:4].upper()}"
@@ -352,9 +618,7 @@ async def update_uploaded_file(
     ext = Path(filename).suffix.lower()
     if ext not in SUPPORTED_EXTS:
         raise HTTPException(status_code=400, detail=f"不支持的文件类型 {ext}，支持: {', '.join(sorted(SUPPORTED_EXTS))}")
-    data = await file.read()
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="文件超过 15MB 上限")
+    data = await _read_upload_limited(file)
 
     kind = file_kind(filename)
     new_chunks: list[DocumentChunk] = []
@@ -383,7 +647,9 @@ async def update_uploaded_file(
         try:
             text = extract_text(data, filename).strip()
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"文件解析失败: {exc}") from exc
+            logger.exception("file parse failed filename=%s", filename)
+            detail = f"文件解析失败: {exc}" if os.getenv("DEEPSIGHT_DEBUG") == "1" else "文件解析失败，请检查文件格式后重试"
+            raise HTTPException(status_code=400, detail=detail) from exc
         if len(text) < 5:
             raise HTTPException(status_code=400, detail="未能从文件中抽取到有效文字（扫描版 PDF 请转为图片上传）")
         doc_id = f"USR-{file_id[:4].upper()}"
@@ -633,19 +899,43 @@ async def restore_seed_knowledge() -> dict:
     return {"ok": True, "total_chunks": len(runtime.retriever.chunks)}
 
 
+def _write_api_key_to_env(key: str | None) -> None:
+    """只更新 DASHSCOPE_API_KEY 行，保留 .env 中的其他配置，并原子写入."""
+    env_path = ROOT_DIR / ".env"
+    try:
+        lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
+    except OSError:
+        lines = []
+    kept = [line for line in lines if not line.strip().startswith("DASHSCOPE_API_KEY=")]
+    if key:
+        kept.append(f"DASHSCOPE_API_KEY={key}")
+    payload = "\n".join(kept).rstrip()
+    if payload:
+        payload += "\n"
+    if not payload and not env_path.exists():
+        return
+    tmp_path = env_path.with_name(".env.tmp")
+    tmp_path.write_text(payload, encoding="utf-8")
+    os.replace(tmp_path, env_path)
+    try:
+        os.chmod(env_path, 0o600)
+    except OSError:
+        pass
+
+
 @app.post("/api/config/apikey")
 async def update_api_key(req: ApiKeyUpdateRequest) -> dict:
-    if os.getenv("DEEPSIGHT_PUBLIC_DEMO") == "1":
-        raise HTTPException(status_code=403, detail="公网演示环境已锁定服务端密钥修改权限")
+    if not _allow_key_update():
+        raise HTTPException(status_code=403, detail="服务端已锁定密钥修改（DEEPSIGHT_ALLOW_KEY_UPDATE=0）")
 
-    env_path = ROOT_DIR / ".env"
     cleaned = req.api_key.strip()
+    if any(ch in cleaned for ch in "\r\n"):
+        raise HTTPException(status_code=400, detail="API Key 格式非法")
     if not cleaned or cleaned.lower() == "clear":
-        if env_path.exists():
-            env_path.unlink()
+        _write_api_key_to_env(None)
         os.environ.pop("DASHSCOPE_API_KEY", None)
     else:
-        env_path.write_text(f"DASHSCOPE_API_KEY={cleaned}\n", encoding="utf-8")
+        _write_api_key_to_env(cleaned)
         os.environ["DASHSCOPE_API_KEY"] = cleaned
 
     await runtime.rebuild_index()
@@ -781,7 +1071,12 @@ async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
                 }
                 yield f"data: {json.dumps(done_payload, ensure_ascii=False)}\n\n"
         except Exception as exc:
-            err_payload = {"type": "error", "message": f"{type(exc).__name__}: {exc}"}
+            request_id = uuid.uuid4().hex[:8]
+            logger.exception("stream failed request_id=%s", request_id)
+            message = "服务处理失败，请稍后重试"
+            if os.getenv("DEEPSIGHT_DEBUG") == "1":
+                message = f"{type(exc).__name__}: {exc}"
+            err_payload = {"type": "error", "message": message, "request_id": request_id}
             yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(

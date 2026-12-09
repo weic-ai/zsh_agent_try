@@ -285,6 +285,10 @@ data/                       # 知识库与上传文件
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
+| GET | `/api/health` | 存活探针（公开） |
+| GET | `/api/auth/config` | 是否需要登录（公开） |
+| POST | `/api/auth/login` | 提交访问令牌，换取会话 Cookie |
+| POST | `/api/auth/logout` | 退出并清除会话 Cookie |
 | GET | `/api/status` | 引擎状态、知识库块数、模型模式 |
 | POST | `/api/documents` | 导入 Markdown，切分并重建索引 |
 | POST | `/api/upload` | 上传图片 / PDF / Word / 文本 |
@@ -310,8 +314,29 @@ SSE 事件类型：`route_decision`、`node_start`、`node_end`、`graph_done`�
 | `LLM_BASE_URL` | 覆盖默认 Base URL |
 | `LLM_MODEL` | 覆盖默认对话模型 |
 | `VISION_MODEL` | 视觉模型，默认 `qwen3-vl-plus` |
+| `DEEPSIGHT_ACCESS_TOKEN` | 访问令牌；公网部署必须设置强随机值 |
+| `DEEPSIGHT_ALLOW_KEY_UPDATE` | 是否允许网页改 Key；公网设为 `0` |
+| `DEEPSIGHT_ENABLE_DOCS` | 是否开放 `/docs`；公网默认 `0` |
+| `DEEPSIGHT_TRUST_PROXY` | 反向代理后设为 `1`，按真实客户端 IP 限流 |
+| `DEEPSIGHT_LLM_RATE_LIMIT` | 模型请求上限，默认 20 次/分钟/IP |
+| `DEEPSIGHT_UPLOAD_RATE_LIMIT` | 上传上限，默认 10 次/分钟/IP |
+| `DEEPSIGHT_WRITE_RATE_LIMIT` | 其他写请求上限，默认 40 次/分钟/IP |
 
 复制 `.env.example` 为 `.env` 后填写。Key 只保存在本地，不要提交到 Git。
+
+### 8.1 访问安全
+
+- 未配置 `DEEPSIGHT_ACCESS_TOKEN` 时，仅 `127.0.0.1` 可直接访问；带代理头的请求一律视为远程并拒绝。
+- 配置令牌后，`/api/*`、`/uploads/*` 与 API 文档均需登录；支持登录页 Cookie、`Authorization: Bearer <token>`、`X-Access-Token` 三种方式。
+- 登录 Cookie 为 HMAC 派生值，`HttpOnly + SameSite=Lax`，HTTPS 下自动加 `Secure`，有效期 7 天。
+- 公网默认锁定网页改 Key 与 API 文档；上传限制 15MB，并已加 CSP、HSTS、`nosniff`、`no-store` 等响应头。
+- 登录 6 次/分钟/IP，模型、上传、其他写请求分别限流；`X-Forwarded-For` 仅在 `DEEPSIGHT_TRUST_PROXY=1` 时采信。
+
+生成令牌：
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
 
 ---
 

@@ -5,6 +5,23 @@ let currentReportStyle = localStorage.getItem("deepsight-report-style") || "conc
 let chatHistory = []; // [{ role: "user"|"assistant", content: "..." }]
 let currentSessionId = null;
 
+async function apiFetch(url, options = {}) {
+  const res = await fetch(url, { credentials: "same-origin", ...options });
+  if (res.status === 401) {
+    showAuthGate("请输入访问令牌后继续使用。");
+    throw new Error("需要访问令牌");
+  }
+  if (res.status === 403 && !String(url).includes("/api/config/apikey")) {
+    const data = await res.clone().json().catch(() => null);
+    const detail = data && data.detail ? String(data.detail) : "";
+    if (detail.includes("DEEPSIGHT_ACCESS_TOKEN")) {
+      showAuthGate(detail);
+      throw new Error(detail);
+    }
+  }
+  return res;
+}
+
 const elEngineBadge = document.getElementById("engineBadge");
 const elKbBadge = document.getElementById("kbBadge");
 const elQueryInput = document.getElementById("queryInput");
@@ -334,8 +351,9 @@ function updateMemoryCounter() {
 
 async function refreshStatus() {
   try {
-    const res = await fetch("/api/status");
+    const res = await apiFetch("/api/status");
     const data = await res.json();
+    hideAuthGate();
     if (data.is_live_llm) {
       elEngineBadge.textContent = `真实模型 · ${data.model}`;
       elEngineBadge.classList.add("live");
@@ -344,11 +362,12 @@ async function refreshStatus() {
       elEngineBadge.classList.remove("live");
     }
     elKbBadge.textContent = `${data.text_chunk_count} 文本 · ${data.image_chunk_count} 图像`;
-    if (data.public_demo_locked) {
-      document.getElementById("btnOpenKey").classList.add("hidden");
-    }
+    const keyBtn = document.getElementById("btnOpenKey");
+    if (keyBtn) keyBtn.classList.toggle("hidden", data.allow_key_update === false);
+    const lockBtn = document.getElementById("btnLock");
+    if (lockBtn) lockBtn.classList.toggle("hidden", !data.auth_required);
   } catch (err) {
-    elEngineBadge.textContent = "服务未连接";
+    elEngineBadge.textContent = err.message === "需要访问令牌" ? "需要登录" : "服务未连接";
   }
 }
 
@@ -497,7 +516,7 @@ async function uploadFiles(fileList) {
     fd.append("file", f, item.filename);
     fd.append("ingest", isImage ? "false" : "true");
     try {
-      const res = await fetch("/api/upload", { method: "POST", body: fd });
+      const res = await apiFetch("/api/upload", { method: "POST", body: fd });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "上传失败");
       Object.assign(item, data, { uploading: false });
@@ -529,7 +548,7 @@ elAttachBar.addEventListener("click", async (e) => {
     renderAttachBar();
     if (removed && removed.file_id) {
       try {
-        await fetch(`/api/upload/${encodeURIComponent(removed.file_id)}`, { method: "DELETE" });
+        await apiFetch(`/api/upload/${encodeURIComponent(removed.file_id)}`, { method: "DELETE" });
         await refreshStatus();
       } catch (_) {}
     }
@@ -544,7 +563,7 @@ elAttachBar.addEventListener("change", async (e) => {
     const enable = e.target.checked;
     e.target.disabled = true;
     try {
-      const res = await fetch(`/api/upload/${encodeURIComponent(item.file_id)}/ingest?enable=${enable}`, { method: "POST" });
+      const res = await apiFetch(`/api/upload/${encodeURIComponent(item.file_id)}/ingest?enable=${enable}`, { method: "POST" });
       if (!res.ok) throw new Error("更新图片入库状态失败");
       item.ingested = enable;
       await refreshStatus();
@@ -619,7 +638,7 @@ async function sendMessage() {
   elBtnRun.textContent = "生成中...";
 
   try {
-    const resp = await fetch("/api/agent/stream", {
+    const resp = await apiFetch("/api/agent/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -817,7 +836,7 @@ async function loadUploadList() {
   if (!box) return;
   box.innerHTML = `<div class="empty-small">加载中…</div>`;
   try {
-    const res = await fetch("/api/uploads");
+    const res = await apiFetch("/api/uploads");
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "加载失败");
     const items = data.items || [];
@@ -862,7 +881,7 @@ document.getElementById("btnClearAllDocs").addEventListener("click", async () =>
   const btn = document.getElementById("btnClearAllDocs");
   btn.disabled = true;
   try {
-    const res = await fetch("/api/kb/clear", { method: "POST" });
+    const res = await apiFetch("/api/kb/clear", { method: "POST" });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "清空失败");
     startNewSession();
@@ -879,7 +898,7 @@ document.getElementById("btnRestoreSeeds").addEventListener("click", async () =>
   const btn = document.getElementById("btnRestoreSeeds");
   btn.disabled = true;
   try {
-    const res = await fetch("/api/kb/restore-seeds", { method: "POST" });
+    const res = await apiFetch("/api/kb/restore-seeds", { method: "POST" });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "恢复失败");
     await loadUploadList();
@@ -902,7 +921,7 @@ document.getElementById("uploadList").addEventListener("click", async (e) => {
     : `/api/documents/${encodeURIComponent(btn.getAttribute("data-doc-id"))}`;
   btn.disabled = true;
   try {
-    const res = await fetch(target, { method: "DELETE" });
+    const res = await apiFetch(target, { method: "DELETE" });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "删除失败");
     startNewSession();
@@ -933,7 +952,7 @@ document.getElementById("modalFileInput").addEventListener("change", async (e) =
     fd.append("file", f, f.name);
     fd.append("ingest", "true");
     try {
-      const res = await fetch("/api/upload", { method: "POST", body: fd });
+      const res = await apiFetch("/api/upload", { method: "POST", body: fd });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "上传失败");
       okCount += 1;
@@ -963,7 +982,7 @@ document.getElementById("btnSubmitDoc").addEventListener("click", async () => {
   btn.disabled = true;
   btn.textContent = "正在分块并构建索引...";
   try {
-    const res = await fetch("/api/documents", {
+    const res = await apiFetch("/api/documents", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ title, category, content }),
@@ -985,7 +1004,7 @@ document.getElementById("btnSubmitDoc").addEventListener("click", async () => {
 });
 
 async function submitApiKey(apiKeyValue) {
-  const res = await fetch("/api/config/apikey", {
+  const res = await apiFetch("/api/config/apikey", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ api_key: apiKeyValue }),
@@ -1008,6 +1027,77 @@ document.getElementById("btnClearKey").addEventListener("click", () => {
   submitApiKey("clear");
 });
 
+
+// 访问令牌登录
+function showAuthGate(message) {
+  const gate = document.getElementById("authGate");
+  if (!gate) return;
+  gate.classList.remove("hidden");
+  const msg = document.getElementById("authGateMsg");
+  if (msg && message) msg.textContent = message;
+  const input = document.getElementById("authTokenInput");
+  if (input) setTimeout(() => input.focus(), 50);
+}
+
+function hideAuthGate() {
+  const gate = document.getElementById("authGate");
+  if (gate) gate.classList.add("hidden");
+}
+
+async function submitAuthToken() {
+  const input = document.getElementById("authTokenInput");
+  const msg = document.getElementById("authGateMsg");
+  const btn = document.getElementById("btnAuthLogin");
+  const token = (input ? input.value : "").trim();
+  if (!token) {
+    if (msg) msg.textContent = "请输入访问令牌";
+    return;
+  }
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "验证中…";
+  }
+  try {
+    const res = await fetch("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      if (msg) msg.textContent = data.detail || "访问令牌错误";
+      return;
+    }
+    location.reload();
+  } catch (err) {
+    if (msg) msg.textContent = "登录请求失败，请重试";
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "进入";
+    }
+  }
+}
+
+const authLoginBtn = document.getElementById("btnAuthLogin");
+if (authLoginBtn) authLoginBtn.addEventListener("click", submitAuthToken);
+const authTokenInput = document.getElementById("authTokenInput");
+if (authTokenInput) {
+  authTokenInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") submitAuthToken();
+  });
+}
+const lockBtn = document.getElementById("btnLock");
+if (lockBtn) {
+  lockBtn.addEventListener("click", async () => {
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+    } catch (err) {
+      // 忽略网络错误，刷新后由服务端状态决定
+    }
+    location.reload();
+  });
+}
 
 // 恢复上次会话
 (function restoreActiveSession() {

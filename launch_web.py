@@ -34,7 +34,7 @@ def main() -> None:
 
         threading.Thread(target=_open, daemon=True).start()
 
-    uvicorn.run("app.api.server:app", host=host, port=port, reload=False)
+    uvicorn.run("app.api.server:app", host=host, port=port, reload=False, proxy_headers=False)
 
 
 if __name__ == "__main__":

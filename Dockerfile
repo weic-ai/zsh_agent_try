@@ -16,4 +16,4 @@ COPY ROADMAP.md ./ROADMAP.md
 EXPOSE 7860
 
 # 同时兼容 Hugging Face Spaces (默认 7860) 与 Render / Railway / 云服务器 ($PORT)
-CMD ["sh", "-c", "uvicorn app.api.server:app --host 0.0.0.0 --port ${PORT:-7860}"]
+CMD ["sh", "-c", "uvicorn app.api.server:app --host 0.0.0.0 --port ${PORT:-7860} --no-proxy-headers"]

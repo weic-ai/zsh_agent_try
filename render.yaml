@@ -7,3 +7,11 @@ services:
       - key: DEEPSIGHT_PUBLIC_DEMO
         value: "1"
       # 可选：在 Render 后台填入 DASHSCOPE_API_KEY 即可启用真实百炼大模型；不填则默认启用高仿真离线演示引擎
+      - key: DEEPSIGHT_ACCESS_TOKEN
+        sync: false
+      - key: DEEPSIGHT_ALLOW_KEY_UPDATE
+        value: "0"
+      - key: DEEPSIGHT_ENABLE_DOCS
+        value: "0"
+      - key: DEEPSIGHT_TRUST_PROXY
+        value: "1"
