@@ -15,7 +15,7 @@ import time
 import uuid
 from collections import deque
 from pathlib import Path
-from typing import AsyncIterator
+from typing import Any, AsyncIterator, Coroutine
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -26,6 +26,7 @@ from app.agent.chat_agent import GeneralChatAgent, IntentRouter
 from app.agent.deep_research import DeepResearchAgent
 from app.api.assets import SVG_ASSETS
 from app.core.config import LLMConfig
+from app.core.database import SessionStore
 from app.core.llm_client import AsyncLLMClient
 from app.core.trace import TraceCollector
 from app.rag.chunker import DocumentChunk, SemanticChunker
@@ -38,6 +39,7 @@ STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 DATA_DIR = ROOT_DIR / "data"
 UPLOAD_DIR = DATA_DIR / "uploads"
 KB_STATE_PATH = DATA_DIR / "kb_state.json"
+SESSION_DB_PATH = DATA_DIR / "lumina.db"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 ACCESS_TOKEN_ENV = "LUMINA_ACCESS_TOKEN"
@@ -61,11 +63,11 @@ UPLOAD_REGISTRY: dict[str, dict] = {}
 
 class ChatTurnItem(BaseModel):
     role: str = Field(..., pattern="^(user|assistant)$")
-    content: str = Field(..., max_length=12000)
+    content: str = Field(..., max_length=30000)
 
 
 class AgentStreamRequest(BaseModel):
-    query: str = Field(default="", max_length=2000, description="用户输入消息（有附件时允许为空）")
+    query: str = Field(default="", max_length=4000, description="用户输入消息（有附件时允许为空）")
     agent_mode: str = Field(default="auto", pattern="^(auto|chat|research)$")
     retrieval_mode: str = Field(default="hybrid", pattern="^(hybrid|bm25|vector)$")
     report_style: str = Field(default="concise", pattern="^(concise|audit|full)$")
@@ -73,6 +75,30 @@ class AgentStreamRequest(BaseModel):
     max_iterations: int = Field(default=2, ge=1, le=4)
     history: list[ChatTurnItem] = Field(default_factory=list)
     attachments: list[str] = Field(default_factory=list, max_length=6, description="已上传附件的 file_id 列表")
+
+
+class SessionMessageItem(BaseModel):
+    id: str = Field(default="", max_length=120)
+    role: str = Field(..., pattern="^(user|assistant)$")
+    content: str = Field(..., max_length=60000)
+    quoteExcerpt: str = Field(default="", max_length=300)
+
+
+class SessionSaveRequest(BaseModel):
+    title: str = Field(default="", max_length=120)
+    updatedAt: int | None = Field(default=None)
+    messages: list[SessionMessageItem] = Field(default_factory=list, max_length=300)
+
+
+class SessionSyncCandidate(BaseModel):
+    id: str = Field(..., min_length=1, max_length=120)
+    title: str = Field(default="", max_length=120)
+    updatedAt: int | None = Field(default=None)
+    messages: list[SessionMessageItem] = Field(default_factory=list, max_length=300)
+
+
+class SessionSyncRequest(BaseModel):
+    sessions: list[SessionSyncCandidate] = Field(default_factory=list, max_length=100)
 
 
 class DocumentIngestRequest(BaseModel):
@@ -247,6 +273,16 @@ class LuminaRuntime:
 # 确保 .env 中的访问令牌/限流配置在读取前已加载（不覆盖已有环境变量）
 LLMConfig._load_local_dotenv()
 runtime = LuminaRuntime()
+_SESSION_STORE_CACHE: dict[Path, SessionStore] = {}
+
+
+def _session_store() -> SessionStore:
+    db_path = Path(SESSION_DB_PATH)
+    store = _SESSION_STORE_CACHE.get(db_path)
+    if store is None:
+        store = SessionStore(db_path=db_path, max_sessions=60)
+        _SESSION_STORE_CACHE[db_path] = store
+    return store
 
 
 def _access_token() -> str:
@@ -543,6 +579,46 @@ async def auth_logout() -> Response:
     response.delete_cookie(SESSION_COOKIE, path="/")
     response.delete_cookie(LEGACY_SESSION_COOKIE, path="/")
     return response
+
+
+@app.get("/api/sessions")
+async def list_chat_sessions() -> dict:
+    sessions = await asyncio.to_thread(_session_store().list_sessions, True)
+    return {"ok": True, "sessions": sessions}
+
+
+@app.post("/api/sessions/sync")
+async def sync_chat_sessions(req: SessionSyncRequest) -> dict:
+    raw_list = [s.model_dump() for s in req.sessions]
+    merged = await asyncio.to_thread(_session_store().merge_sessions, raw_list)
+    return {"ok": True, "sessions": merged}
+
+
+@app.get("/api/sessions/{session_id}")
+async def get_chat_session(session_id: str) -> dict:
+    item = await asyncio.to_thread(_session_store().get_session, session_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="会话不存在或已被删除")
+    return {"ok": True, "session": item}
+
+
+@app.put("/api/sessions/{session_id}")
+async def put_chat_session(session_id: str, req: SessionSaveRequest) -> dict:
+    raw_msgs = [m.model_dump() for m in req.messages]
+    saved = await asyncio.to_thread(
+        _session_store().save_session,
+        session_id,
+        raw_msgs,
+        req.title,
+        req.updatedAt,
+    )
+    return {"ok": True, "session": saved}
+
+
+@app.delete("/api/sessions/{session_id}")
+async def remove_chat_session(session_id: str) -> dict:
+    deleted = await asyncio.to_thread(_session_store().delete_session, session_id)
+    return {"ok": True, "deleted": deleted}
 
 
 @app.get("/api/status")
@@ -1345,19 +1421,60 @@ def _infer_folder_from_query(query: str, folders: list[str]) -> str | None:
     return None
 
 
+async def _drain_task_events(
+    coro: Coroutine[Any, Any, Any],
+    event_queue: asyncio.Queue[dict[str, Any]],
+    result_box: dict[str, Any],
+) -> AsyncIterator[str]:
+    """后台运行 Agent 协程并实时把队列中的 token_delta / 节点事件按 SSE 帧推送给客户端."""
+    task = asyncio.create_task(coro)
+    try:
+        while not task.done() or not event_queue.empty():
+            if task.done() and event_queue.empty():
+                break
+            wait_ev = asyncio.create_task(event_queue.get())
+            done_set, _ = await asyncio.wait(
+                {task, wait_ev}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if wait_ev in done_set:
+                ev_obj = wait_ev.result()
+                yield f"data: {json.dumps(ev_obj, ensure_ascii=False)}\n\n"
+            else:
+                wait_ev.cancel()
+                while not event_queue.empty():
+                    ev_obj = event_queue.get_nowait()
+                    yield f"data: {json.dumps(ev_obj, ensure_ascii=False)}\n\n"
+                break
+        result_box["value"] = await task
+    finally:
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+
 @app.post("/api/agent/stream")
 @app.post("/api/research/stream")
 async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
-    """统一 SSE 流式入口：根据意图自动路由至『日常多轮对话 Agent』或『StateGraph 深度研究引擎』."""
+    """统一 SSE 流式入口：根据意图自动路由至『日常多轮对话 Agent』或『StateGraph 深度研究引擎』，支持逐 Token 流式输出与随时中断."""
     await runtime.ensure_ready()
 
     async def _event_gen() -> AsyncIterator[str]:
         tracer = TraceCollector()
+        event_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+        def push_token(piece: str) -> None:
+            if piece:
+                event_queue.put_nowait({"type": "token_delta", "delta": piece})
+
         try:
             raw_q = req.query.strip()
             image_uris = [
                 UPLOAD_REGISTRY[fid]["data_uri"]
                 for fid in req.attachments
+                for _ in (0,)
                 if fid in UPLOAD_REGISTRY and UPLOAD_REGISTRY[fid].get("data_uri")
             ]
             doc_entries = [
@@ -1375,7 +1492,20 @@ async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
                 yield f"data: {json.dumps({'type': 'route_decision', 'route': 'chat', 'reason': reason}, ensure_ascii=False)}\n\n"
                 hist = [{"role": h.role, "content": h.content} for h in req.history[-8:]]
                 vision_prompt = raw_q or "请查看这张图片，识别图中内容与文字并作清晰解读。"
-                vresp = await runtime.llm_client.vision_chat(vision_prompt, image_uris, history=hist, tracer=tracer)
+                box: dict[str, Any] = {}
+                async for sse_chunk in _drain_task_events(
+                    runtime.llm_client.vision_chat_stream(
+                        vision_prompt,
+                        image_uris,
+                        history=hist,
+                        on_token=push_token,
+                        tracer=tracer,
+                    ),
+                    event_queue,
+                    box,
+                ):
+                    yield sse_chunk
+                vresp = box["value"]
                 done_vision = {
                     "type": "chat_reply",
                     "route": "vision",
@@ -1410,12 +1540,20 @@ async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
 
             if route == "chat":
                 hist_dicts = [{"role": h.role, "content": h.content} for h in req.history]
-                chat_res = await runtime.chat_agent.chat_turn(
-                    user_message=effective_query,
-                    history=hist_dicts,
-                    report_style=req.report_style,
-                    tracer=tracer,
-                )
+                box = {}
+                async for sse_chunk in _drain_task_events(
+                    runtime.chat_agent.chat_turn(
+                        user_message=effective_query,
+                        history=hist_dicts,
+                        report_style=req.report_style,
+                        on_token=push_token,
+                        tracer=tracer,
+                    ),
+                    event_queue,
+                    box,
+                ):
+                    yield sse_chunk
+                chat_res = box["value"]
                 done_chat = {
                     "type": "chat_reply",
                     "route": "chat",
@@ -1427,33 +1565,42 @@ async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
                 yield f"data: {json.dumps(done_chat, ensure_ascii=False)}\n\n"
                 return
 
-            # route == "research"：走四节点 StateGraph 深度知识库研究流
+            # route == "research"：走四节点 StateGraph 深度知识库研究流（Reporter 阶段实时流式吐字）
             runtime.agent.max_iterations = req.max_iterations
-            final_state = None
-            async for ev, state in runtime.agent.research_stream(
-                query=effective_query,
-                retrieval_mode=req.retrieval_mode,
-                report_style=req.report_style,
-                folder=target_folder,
-                tracer=tracer,
-            ):
-                final_state = state
-                frame = {
-                    "type": ev.event,
-                    "node": ev.node,
-                    "step_index": ev.step_index,
-                    "duration_ms": ev.duration_ms,
-                    "detail": ev.detail,
-                    "sub_queries": state.sub_queries,
-                    "critic_notes": state.critic_notes,
-                    "text_evidences": sorted(
-                        state.text_evidences.values(), key=lambda x: x["score"], reverse=True
-                    ),
-                    "image_evidences": sorted(
-                        state.image_evidences.values(), key=lambda x: x["score"], reverse=True
-                    ),
-                }
-                yield f"data: {json.dumps(frame, ensure_ascii=False)}\n\n"
+
+            async def _collect_research():
+                last_state = None
+                async for ev, state in runtime.agent.research_stream(
+                    query=effective_query,
+                    retrieval_mode=req.retrieval_mode,
+                    report_style=req.report_style,
+                    folder=target_folder,
+                    on_token=push_token,
+                    tracer=tracer,
+                ):
+                    last_state = state
+                    frame = {
+                        "type": ev.event,
+                        "node": ev.node,
+                        "step_index": ev.step_index,
+                        "duration_ms": ev.duration_ms,
+                        "detail": ev.detail,
+                        "sub_queries": state.sub_queries,
+                        "critic_notes": state.critic_notes,
+                        "text_evidences": sorted(
+                            state.text_evidences.values(), key=lambda x: x["score"], reverse=True
+                        ),
+                        "image_evidences": sorted(
+                            state.image_evidences.values(), key=lambda x: x["score"], reverse=True
+                        ),
+                    }
+                    event_queue.put_nowait(frame)
+                return last_state
+
+            box = {}
+            async for sse_chunk in _drain_task_events(_collect_research(), event_queue, box):
+                yield sse_chunk
+            final_state = box.get("value")
 
             if final_state is not None:
                 done_payload = {
@@ -1475,6 +1622,8 @@ async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
                     "trace": tracer.summary(),
                 }
                 yield f"data: {json.dumps(done_payload, ensure_ascii=False)}\n\n"
+        except (asyncio.CancelledError, GeneratorExit):
+            raise
         except Exception as exc:
             request_id = uuid.uuid4().hex[:8]
             logger.exception("stream failed request_id=%s", request_id)

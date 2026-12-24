@@ -16,10 +16,10 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 
 from app.agent.state_graph import END, GraphStepEvent, StateGraph
-from app.core.llm_client import AsyncLLMClient
+from app.core.llm_client import AsyncLLMClient, _emit_token
 from app.core.trace import TraceCollector
 from app.rag.hybrid_retriever import HybridMultimodalRetriever
 
@@ -47,6 +47,7 @@ class ResearchState:
     report_markdown: str = ""
     verified_citations: list[str] = field(default_factory=list)
     hallucinated_citations: list[str] = field(default_factory=list)
+    on_token: Callable[[str], Any] | None = field(default=None, repr=False)
 
 
 class DeepResearchAgent:
@@ -330,10 +331,17 @@ class DeepResearchAgent:
                     ),
                 },
             ]
-            resp = await self.llm.chat(prompt, tracer=tracer)
+            if state.on_token is not None:
+                resp = await self.llm.chat_stream(prompt, on_token=state.on_token, tracer=tracer)
+            else:
+                resp = await self.llm.chat(prompt, tracer=tracer)
             report = resp.content.strip()
         else:
             report = self._synthesize_grounded_report(state, ranked_texts, ranked_imgs)
+            if state.on_token is not None and report:
+                for idx in range(0, len(report), 10):
+                    await asyncio.sleep(0.01)
+                    await _emit_token(state.on_token, report[idx : idx + 10])
 
         # Citation Grounding Verifier：逐一核验报告中的引用标签是否真实存在于召回证据池
         valid_pool = set(state.text_evidences.keys()) | set(state.image_evidences.keys())
@@ -444,6 +452,7 @@ class DeepResearchAgent:
         retrieval_mode: str = "hybrid",
         report_style: str = "concise",
         folder: str | None = None,
+        on_token: Callable[[str], Any] | None = None,
         tracer: TraceCollector | None = None,
     ) -> AsyncIterator[tuple[GraphStepEvent, ResearchState]]:
         state = ResearchState(
@@ -452,6 +461,7 @@ class DeepResearchAgent:
             report_style=report_style,
             folder=folder or None,
             max_iterations=self.max_iterations,
+            on_token=on_token,
         )
         async for ev in self.graph.run_stream(state, tracer=tracer):
             yield ev, state

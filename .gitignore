@@ -9,4 +9,6 @@ dist/
 build/
 data/uploads/
 data/kb_state.json
+data/*.db*
+data/*.sqlite*
 

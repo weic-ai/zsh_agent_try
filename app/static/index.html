@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Lumina Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261224s" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261224t" />
 </head>
 <body>
   <div class="app-shell" id="appShell">
@@ -79,7 +79,7 @@
 
       <div id="sessionList" class="session-list"></div>
 
-      <div class="sidebar-footer">会话保存在本机浏览器，不跨设备同步。</div>
+      <div class="sidebar-footer" id="sidebarSyncNote">会话已云端同步，手机与电脑实时互通。</div>
     </aside>
 
     <!-- 右侧主内容区 -->
@@ -220,8 +220,11 @@
                       </svg>
                     </button>
                     <button id="btnRun" class="send-circle-btn" type="button" title="发送消息 (Enter)" aria-label="发送消息">
-                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                      <svg class="icon-send" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
                         <path d="M12 19V5M5 12l7-7 7 7" />
+                      </svg>
+                      <svg class="icon-stop" width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
+                        <rect x="4" y="4" width="16" height="16" rx="3.2" />
                       </svg>
                     </button>
                   </div>
@@ -414,6 +417,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261224s"></script>
+  <script src="/static/app.js?v=20261224t"></script>
 </body>
 </html>

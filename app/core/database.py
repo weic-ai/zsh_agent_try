@@ -1,0 +1,323 @@
+"""基于 SQLite (WAL 模式) 的会话与多轮消息持久化存储层.
+
+设计要点：
+1. 零第三方依赖：基于 Python 标准库 `sqlite3`，在 1GB 内存轻量服务器与本地 Windows 上开箱即用；
+2. 并发与崩溃安全：启用 `PRAGMA journal_mode=WAL` 与外键级联删除 (`ON DELETE CASCADE`)，配合可重入锁串行化写事务；
+3. 跨端同步支持：提供完整会话 CRUD 与浏览器旧版 `localStorage` 历史记录无损合并迁移 (`merge_sessions`)。
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+class SessionStore:
+    """管理跨设备同步的对话会话 (sessions) 与消息明细 (messages)."""
+
+    def __init__(self, db_path: Path, max_sessions: int = 100) -> None:
+        self.db_path = Path(db_path)
+        self.max_sessions = max_sessions
+        self._lock = threading.RLock()
+        self._initialized = False
+
+    def _connect(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON;")
+        return conn
+
+    def ensure_schema(self) -> None:
+        if self._initialized and self.db_path.is_file():
+            return
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute("PRAGMA journal_mode = WAL;")
+                conn.execute("PRAGMA synchronous = NORMAL;")
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS sessions (
+                        id TEXT PRIMARY KEY,
+                        title TEXT NOT NULL,
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS messages (
+                        id TEXT PRIMARY KEY,
+                        session_id TEXT NOT NULL,
+                        seq INTEGER NOT NULL,
+                        role TEXT NOT NULL,
+                        content TEXT NOT NULL,
+                        quote_excerpt TEXT NOT NULL DEFAULT '',
+                        FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_sessions_updated
+                        ON sessions(updated_at DESC);
+
+                    CREATE INDEX IF NOT EXISTS idx_messages_session_seq
+                        ON messages(session_id, seq ASC);
+                    """
+                )
+            self._initialized = True
+
+    @staticmethod
+    def _normalize_messages(raw_messages: list[dict[str, Any]]) -> list[dict[str, str]]:
+        cleaned: list[dict[str, str]] = []
+        for idx, m in enumerate(raw_messages or []):
+            if not isinstance(m, dict):
+                continue
+            role = "user" if m.get("role") == "user" else "assistant"
+            content = str(m.get("content") or "")
+            if not content.strip():
+                continue
+            mid = str(m.get("id") or f"m-{_now_ms()}-{idx}-{uuid.uuid4().hex[:5]}")
+            quote = str(m.get("quoteExcerpt") or m.get("quote_excerpt") or "")[:200]
+            cleaned.append(
+                {
+                    "id": mid,
+                    "role": role,
+                    "content": content,
+                    "quoteExcerpt": quote,
+                }
+            )
+        return cleaned
+
+    @staticmethod
+    def _derive_title(title: str | None, messages: list[dict[str, str]]) -> str:
+        raw_title = (title or "").strip()
+        if raw_title and raw_title != "新会话":
+            return raw_title[:60]
+        first_user = next((m["content"] for m in messages if m["role"] == "user"), "")
+        derived = " ".join(first_user.split()).strip()[:24]
+        return derived or raw_title[:60] or "新会话"
+
+    @staticmethod
+    def _strip_sid_prefix(sid: str, raw_mid: str) -> str:
+        prefix = f"{sid}:"
+        return raw_mid[len(prefix) :] if raw_mid.startswith(prefix) else raw_mid
+
+    def list_sessions(self, include_messages: bool = True, limit: int | None = None) -> list[dict[str, Any]]:
+        self.ensure_schema()
+        cap = limit or self.max_sessions
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, title, created_at, updated_at
+                FROM sessions
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (cap,),
+            ).fetchall()
+
+            if not rows:
+                return []
+
+            sessions: list[dict[str, Any]] = []
+            session_ids = [r["id"] for r in rows]
+            msgs_by_sid: dict[str, list[dict[str, Any]]] = {sid: [] for sid in session_ids}
+
+            if include_messages:
+                placeholders = ",".join("?" for _ in session_ids)
+                msg_rows = conn.execute(
+                    f"""
+                    SELECT id, session_id, role, content, quote_excerpt
+                    FROM messages
+                    WHERE session_id IN ({placeholders})
+                    ORDER BY session_id, seq ASC
+                    """,
+                    session_ids,
+                ).fetchall()
+                for mr in msg_rows:
+                    sid_val = mr["session_id"]
+                    item: dict[str, Any] = {
+                        "id": self._strip_sid_prefix(sid_val, mr["id"]),
+                        "role": mr["role"],
+                        "content": mr["content"],
+                    }
+                    if mr["quote_excerpt"]:
+                        item["quoteExcerpt"] = mr["quote_excerpt"]
+                    msgs_by_sid[sid_val].append(item)
+
+            for r in rows:
+                sid = r["id"]
+                msgs = msgs_by_sid[sid]
+                sessions.append(
+                    {
+                        "id": sid,
+                        "title": r["title"],
+                        "createdAt": r["created_at"],
+                        "updatedAt": r["updated_at"],
+                        "messages": msgs,
+                    }
+                )
+            return sessions
+
+    def get_session(self, session_id: str) -> dict[str, Any] | None:
+        self.ensure_schema()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, title, created_at, updated_at FROM sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            msg_rows = conn.execute(
+                """
+                SELECT id, role, content, quote_excerpt
+                FROM messages
+                WHERE session_id = ?
+                ORDER BY seq ASC
+                """,
+                (session_id,),
+            ).fetchall()
+            msgs: list[dict[str, Any]] = []
+            for mr in msg_rows:
+                item: dict[str, Any] = {
+                    "id": self._strip_sid_prefix(session_id, mr["id"]),
+                    "role": mr["role"],
+                    "content": mr["content"],
+                }
+                if mr["quote_excerpt"]:
+                    item["quoteExcerpt"] = mr["quote_excerpt"]
+                msgs.append(item)
+            return {
+                "id": row["id"],
+                "title": row["title"],
+                "createdAt": row["created_at"],
+                "updatedAt": row["updated_at"],
+                "messages": msgs,
+            }
+
+    def save_session(
+        self,
+        session_id: str,
+        messages: list[dict[str, Any]],
+        title: str | None = None,
+        updated_at: int | None = None,
+    ) -> dict[str, Any] | None:
+        """创建或全量更新单条会话；若传入消息列表为空则自动清理该空会话."""
+        self.ensure_schema()
+        sid = session_id.strip()
+        if not sid:
+            raise ValueError("session_id 不能为空")
+
+        norm_msgs = self._normalize_messages(messages)
+        if not norm_msgs:
+            self.delete_session(sid)
+            return None
+
+        now = updated_at if (updated_at and updated_at > 0) else _now_ms()
+        final_title = self._derive_title(title, norm_msgs)
+
+        with self._lock, self._connect() as conn:
+            existing = conn.execute(
+                "SELECT created_at FROM sessions WHERE id = ?",
+                (sid,),
+            ).fetchone()
+            created_at = int(existing["created_at"]) if existing else now
+
+            conn.execute(
+                """
+                INSERT INTO sessions (id, title, created_at, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    title = excluded.title,
+                    updated_at = excluded.updated_at
+                """,
+                (sid, final_title, created_at, now),
+            )
+            conn.execute("DELETE FROM messages WHERE session_id = ?", (sid,))
+
+            used_ids: set[str] = set()
+            rows_to_insert: list[tuple[str, str, int, str, str, str]] = []
+            for seq, m in enumerate(norm_msgs):
+                mid = m["id"]
+                # 防止不同会话或重试时消息主键冲突
+                scoped_mid = mid if mid.startswith(f"{sid}:") else f"{sid}:{mid}"
+                while scoped_mid in used_ids:
+                    scoped_mid = f"{sid}:{mid}-{uuid.uuid4().hex[:4]}"
+                used_ids.add(scoped_mid)
+                rows_to_insert.append(
+                    (scoped_mid, sid, seq, m["role"], m["content"], m["quoteExcerpt"])
+                )
+
+            conn.executemany(
+                """
+                INSERT INTO messages (id, session_id, seq, role, content, quote_excerpt)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                rows_to_insert,
+            )
+
+            # 超出上限时自动裁剪最旧的会话
+            conn.execute(
+                """
+                DELETE FROM sessions
+                WHERE id NOT IN (
+                    SELECT id FROM sessions ORDER BY updated_at DESC LIMIT ?
+                )
+                """,
+                (self.max_sessions,),
+            )
+
+        # 返回给前端的 message id 保持前端原本的短 id，方便 DOM data-msg-id 对齐
+        out_msgs: list[dict[str, Any]] = []
+        for m in norm_msgs:
+            item: dict[str, Any] = {"id": m["id"], "role": m["role"], "content": m["content"]}
+            if m["quoteExcerpt"]:
+                item["quoteExcerpt"] = m["quoteExcerpt"]
+            out_msgs.append(item)
+
+        return {
+            "id": sid,
+            "title": final_title,
+            "createdAt": created_at,
+            "updatedAt": now,
+            "messages": out_msgs,
+        }
+
+    def merge_sessions(self, client_sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """将浏览器本地历史会话安全合并进 SQLite（仅当云端不存在或客户端版本更新时写入）."""
+        self.ensure_schema()
+        with self._lock:
+            for raw in client_sessions or []:
+                if not isinstance(raw, dict):
+                    continue
+                sid = str(raw.get("id") or "").strip()
+                msgs = raw.get("messages")
+                if not sid or not isinstance(msgs, list) or not msgs:
+                    continue
+                client_ts = int(raw.get("updatedAt") or raw.get("updated_at") or _now_ms())
+                existing = self.get_session(sid)
+                if existing is None or client_ts > int(existing.get("updatedAt") or 0):
+                    self.save_session(
+                        session_id=sid,
+                        messages=msgs,
+                        title=str(raw.get("title") or ""),
+                        updated_at=client_ts,
+                    )
+            return self.list_sessions(include_messages=True)
+
+    def delete_session(self, session_id: str) -> bool:
+        self.ensure_schema()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            return cur.rowcount > 0
+
+    def clear_all(self) -> int:
+        self.ensure_schema()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM sessions")
+            return cur.rowcount

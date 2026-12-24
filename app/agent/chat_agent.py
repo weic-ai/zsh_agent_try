@@ -19,11 +19,11 @@ import json
 import math
 import operator
 import re
-from typing import Annotated, Any
+from typing import Annotated, Any, Callable
 
 from pydantic import Field
 
-from app.core.llm_client import AsyncLLMClient
+from app.core.llm_client import AsyncLLMClient, _emit_token
 from app.core.trace import TraceCollector
 from app.rag.hybrid_retriever import HybridMultimodalRetriever
 from app.tools.registry import ToolRegistry
@@ -233,9 +233,10 @@ class GeneralChatAgent:
         user_message: str,
         history: list[dict[str, str]] | None = None,
         report_style: str = "concise",
+        on_token: Callable[[str], Any] | None = None,
         tracer: TraceCollector | None = None,
     ) -> dict[str, Any]:
-        """执行一轮带历史记忆与自动工具调用的日常对话."""
+        """执行一轮带历史记忆、工具调用与可选增量 Token 流式回调的日常对话."""
         trimmed_history = [
             {"role": m["role"], "content": m["content"]}
             for m in (history or [])[-self.max_history_messages :]
@@ -246,6 +247,10 @@ class GeneralChatAgent:
 
         if self.llm.config.provider == "mock":
             reply = self._offline_smart_reply(user_message, trimmed_history, used_tools)
+            if on_token is not None and reply:
+                for idx in range(0, len(reply), 6):
+                    await asyncio.sleep(0.012)
+                    await _emit_token(on_token, reply[idx : idx + 6])
             return {"reply": reply, "used_tools": used_tools}
 
         style_hint = {
@@ -264,7 +269,12 @@ class GeneralChatAgent:
         final_reply = ""
         for step in range(1, 5):
             active_tools = schemas if step < 4 else None
-            resp = await self.llm.chat(messages, tools=active_tools, tracer=tracer)
+            if on_token is not None:
+                resp = await self.llm.chat_stream(
+                    messages, tools=active_tools, on_token=on_token, tracer=tracer
+                )
+            else:
+                resp = await self.llm.chat(messages, tools=active_tools, tracer=tracer)
             messages.append(resp.to_assistant_message())
 
             if not resp.tool_calls:

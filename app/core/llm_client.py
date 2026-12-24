@@ -9,13 +9,15 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import random
 import ssl
+import threading
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 import certifi
 
@@ -54,6 +56,21 @@ class LLMResponse:
         return msg
 
 
+class _StreamRetryableError(Exception):
+    def __init__(self, cause: Exception, emitted_any: bool = False) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+        self.emitted_any = emitted_any
+
+
+async def _emit_token(on_token: Callable[[str], Any] | None, piece: str) -> None:
+    if not on_token or not piece:
+        return
+    res = on_token(piece)
+    if inspect.isawaitable(res):
+        await res
+
+
 class AsyncLLMClient:
     """支持多供应商路由、指数退避重试与 Span 级链路追踪的异步大模型客户端."""
 
@@ -80,6 +97,245 @@ class AsyncLLMClient:
                 span.metadata["tool_calls"] = [tc.name for tc in resp.tool_calls]
                 return resp
         return await self._chat_with_retry(messages, tools)
+
+    async def chat_stream(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        on_token: Callable[[str], Any] | None = None,
+        tracer: TraceCollector | None = None,
+    ) -> LLMResponse:
+        """增量流式对话：边生成边通过 on_token 回调推送增量文本片段，并兼容 Tool Call 聚合."""
+        if tracer is not None:
+            with tracer.start_span(
+                name=f"llm_stream:{self.config.model}",
+                kind="llm",
+                provider=self.config.provider,
+                msg_count=len(messages),
+            ) as span:
+                resp = await self._stream_chat_with_retry(
+                    messages=messages,
+                    tools=tools,
+                    model_name=self.config.model,
+                    on_token=on_token,
+                )
+                span.prompt_tokens = resp.prompt_tokens
+                span.completion_tokens = resp.completion_tokens
+                span.metadata["tool_calls"] = [tc.name for tc in resp.tool_calls]
+                return resp
+        return await self._stream_chat_with_retry(
+            messages=messages,
+            tools=tools,
+            model_name=self.config.model,
+            on_token=on_token,
+        )
+
+    async def _stream_chat_with_retry(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        model_name: str,
+        on_token: Callable[[str], Any] | None,
+    ) -> LLMResponse:
+        if self.config.provider == "mock":
+            resp = await self._mock_chat(messages, tools)
+            if not resp.tool_calls and resp.content and on_token is not None:
+                for idx in range(0, len(resp.content), 6):
+                    await asyncio.sleep(0.012)
+                    await _emit_token(on_token, resp.content[idx : idx + 6])
+            return resp
+
+        payload: dict[str, Any] = {
+            "model": model_name,
+            "messages": messages,
+            "temperature": self.config.temperature,
+            "stream": True,
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+
+        url = f"{self.config.base_url.rstrip('/')}/chat/completions"
+        body = json.dumps(payload).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "Authorization": f"Bearer {self.config.api_key}",
+        }
+
+        last_err: Exception | None = None
+        for attempt in range(self.config.max_retries):
+            emitted_any = False
+            try:
+                return await self._consume_sse_once(url, body, headers, model_name, on_token)
+            except _StreamRetryableError as exc:
+                last_err = exc.cause
+                emitted_any = exc.emitted_any
+            except asyncio.CancelledError:
+                raise
+
+            if emitted_any or attempt >= self.config.max_retries - 1:
+                break
+            backoff = (0.5 * (2**attempt)) + random.uniform(0.05, 0.25)
+            await asyncio.sleep(backoff)
+
+        raise RuntimeError(f"LLM 流式 API 请求失败: {last_err}")
+
+    async def _consume_sse_once(
+        self,
+        url: str,
+        body: bytes,
+        headers: dict[str, str],
+        model_name: str,
+        on_token: Callable[[str], Any] | None,
+    ) -> LLMResponse:
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        cancel_event = threading.Event()
+        holder: dict[str, Any] = {"resp": None}
+
+        def _worker() -> None:
+            req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+            try:
+                resp = urllib.request.urlopen(
+                    req, timeout=self.config.timeout_seconds, context=self._ssl_ctx
+                )
+                holder["resp"] = resp
+                with resp:
+                    while not cancel_event.is_set():
+                        raw_line = resp.readline()
+                        if not raw_line:
+                            break
+                        if cancel_event.is_set():
+                            break
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if not line or line.startswith(":"):
+                            continue
+                        if not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk_obj = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+                        loop.call_soon_threadsafe(queue.put_nowait, ("chunk", chunk_obj))
+                loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
+            except urllib.error.HTTPError as exc:
+                if exc.code in (429, 500, 502, 503, 504):
+                    loop.call_soon_threadsafe(queue.put_nowait, ("retryable", exc))
+                else:
+                    detail = ""
+                    try:
+                        detail = exc.read().decode("utf-8", errors="replace")
+                    except Exception:
+                        pass
+                    err = RuntimeError(f"LLM API 请求失败 (HTTP {exc.code}): {detail}")
+                    loop.call_soon_threadsafe(queue.put_nowait, ("fatal", err))
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                if not cancel_event.is_set():
+                    loop.call_soon_threadsafe(queue.put_nowait, ("retryable", exc))
+                else:
+                    loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
+            except Exception as exc:
+                if not cancel_event.is_set():
+                    loop.call_soon_threadsafe(queue.put_nowait, ("fatal", exc))
+
+        worker_thread = threading.Thread(target=_worker, name="lumina-llm-sse", daemon=True)
+        worker_thread.start()
+
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tool_calls_map: dict[int, dict[str, str]] = {}
+        prompt_tokens = 0
+        completion_tokens = 0
+        resolved_model = model_name
+        emitted_any = False
+
+        try:
+            while True:
+                kind, payload = await queue.get()
+                if kind == "done":
+                    break
+                if kind == "fatal":
+                    raise payload
+                if kind == "retryable":
+                    raise _StreamRetryableError(payload, emitted_any=emitted_any)
+
+                chunk: dict[str, Any] = payload
+                if chunk.get("model"):
+                    resolved_model = str(chunk["model"])
+                usage = chunk.get("usage")
+                if isinstance(usage, dict):
+                    prompt_tokens = int(usage.get("prompt_tokens", prompt_tokens) or 0)
+                    completion_tokens = int(usage.get("completion_tokens", completion_tokens) or 0)
+
+                choices = chunk.get("choices")
+                if not isinstance(choices, list) or not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                if not isinstance(delta, dict):
+                    continue
+
+                if delta.get("reasoning_content"):
+                    reasoning_parts.append(str(delta["reasoning_content"]))
+
+                raw_tcs = delta.get("tool_calls")
+                if isinstance(raw_tcs, list):
+                    for tc in raw_tcs:
+                        if not isinstance(tc, dict):
+                            continue
+                        idx = int(tc.get("index", 0) or 0)
+                        entry = tool_calls_map.setdefault(
+                            idx, {"id": "", "name": "", "arguments": ""}
+                        )
+                        if tc.get("id"):
+                            entry["id"] = str(tc["id"])
+                        fn = tc.get("function") or {}
+                        if isinstance(fn, dict):
+                            if fn.get("name"):
+                                entry["name"] += str(fn["name"])
+                            if fn.get("arguments"):
+                                entry["arguments"] += str(fn["arguments"])
+
+                piece = delta.get("content")
+                if piece:
+                    piece_str = str(piece)
+                    content_parts.append(piece_str)
+                    if not tool_calls_map:
+                        emitted_any = True
+                        await _emit_token(on_token, piece_str)
+        finally:
+            cancel_event.set()
+            raw_resp = holder.get("resp")
+            if raw_resp is not None:
+                try:
+                    raw_resp.close()
+                except Exception:
+                    pass
+
+        tool_calls = [
+            ToolCallRequest(
+                id=item["id"] or f"call_{idx}",
+                name=item["name"],
+                arguments=item["arguments"] or "{}",
+            )
+            for idx, item in sorted(tool_calls_map.items(), key=lambda kv: kv[0])
+            if item["name"]
+        ]
+        full_content = "".join(content_parts)
+        if not completion_tokens and full_content:
+            completion_tokens = max(1, len(full_content) // 2)
+
+        return LLMResponse(
+            content=full_content,
+            reasoning_content="".join(reasoning_parts),
+            tool_calls=tool_calls,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            model=resolved_model,
+        )
 
     async def _chat_with_retry(
         self,
@@ -239,6 +495,51 @@ class AsyncLLMClient:
                 span.completion_tokens = resp.completion_tokens
                 return resp
         return await _do()
+
+    async def vision_chat_stream(
+        self,
+        prompt: str,
+        image_data_uris: list[str],
+        history: list[dict[str, Any]] | None = None,
+        on_token: Callable[[str], Any] | None = None,
+        tracer: TraceCollector | None = None,
+    ) -> LLMResponse:
+        """多模态视觉理解（流式版）：实时通过 on_token 推送视觉模型生成的增量文字."""
+        if self.config.provider == "mock":
+            resp = await self.vision_chat(prompt, image_data_uris, history=history, tracer=tracer)
+            if resp.content and on_token is not None:
+                for idx in range(0, len(resp.content), 6):
+                    await asyncio.sleep(0.012)
+                    await _emit_token(on_token, resp.content[idx : idx + 6])
+            return resp
+
+        content: list[dict[str, Any]] = [
+            {"type": "image_url", "image_url": {"url": uri}} for uri in image_data_uris
+        ]
+        content.append({"type": "text", "text": prompt})
+        messages: list[dict[str, Any]] = [*(history or []), {"role": "user", "content": content}]
+
+        if tracer is not None:
+            with tracer.start_span(
+                name=f"vision_stream:{self.config.vision_model}",
+                kind="llm",
+                images=len(image_data_uris),
+            ) as span:
+                resp = await self._stream_chat_with_retry(
+                    messages=messages,
+                    tools=None,
+                    model_name=self.config.vision_model,
+                    on_token=on_token,
+                )
+                span.prompt_tokens = resp.prompt_tokens
+                span.completion_tokens = resp.completion_tokens
+                return resp
+        return await self._stream_chat_with_retry(
+            messages=messages,
+            tools=None,
+            model_name=self.config.vision_model,
+            on_token=on_token,
+        )
 
     async def embed(
         self,

@@ -788,7 +788,7 @@ body {
   background: var(--fill-2);
 }
 
-/* Circular send button */
+/* Circular send / stop button */
 .send-circle-btn {
   width: 34px;
   height: 34px;
@@ -800,7 +800,29 @@ body {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: opacity var(--dur-fast) ease, transform var(--dur-fast) ease;
+  transition: background var(--dur-fast) ease, opacity var(--dur-fast) ease, transform var(--dur-fast) ease;
+}
+
+.send-circle-btn .icon-stop {
+  display: none;
+}
+
+.send-circle-btn.is-stopping {
+  background: #1d1d1f;
+  color: #ffffff;
+}
+
+.send-circle-btn.is-stopping:hover:not(:disabled) {
+  background: var(--red-fill);
+  opacity: 1;
+}
+
+.send-circle-btn.is-stopping .icon-send {
+  display: none;
+}
+
+.send-circle-btn.is-stopping .icon-stop {
+  display: block;
 }
 
 .send-circle-btn:hover:not(:disabled) {
@@ -814,15 +836,6 @@ body {
 .send-circle-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
-}
-
-.send-circle-btn.loading svg {
-  animation: pulse-op 1s ease-in-out infinite;
-}
-
-@keyframes pulse-op {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.35; }
 }
 
 /* ================= Two-Mode Switcher Below Composer (对话 | 检索资料) ================= */
@@ -1075,6 +1088,28 @@ body {
 .route-tag.research {
   background: var(--accent-tint);
   color: var(--accent-text);
+}
+
+.route-tag.stopped {
+  background: var(--orange-tint);
+  color: var(--orange-text);
+}
+
+/* Streaming typewriter cursor */
+.stream-cursor {
+  display: inline-block;
+  width: 2px;
+  height: 1.05em;
+  margin-left: 3px;
+  vertical-align: -0.16em;
+  border-radius: 1px;
+  background: var(--accent);
+  animation: stream-cursor-blink 0.85s steps(2, start) infinite;
+}
+
+@keyframes stream-cursor-blink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0; }
 }
 
 .tool-call-badge {
