@@ -756,20 +756,32 @@ function handleStreamEvent(ev, userQuery, ui) {
 // 模式胶囊切换：路由模式 (自动/对话/研究) 与 呈现模式 (精简/审计/全量) 独立控制
 document.querySelectorAll("#agentModePills .mode-pill").forEach((btn) => {
   btn.addEventListener("click", () => {
-    document.querySelectorAll("#agentModePills .mode-pill").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll("#agentModePills .mode-pill").forEach((b) => {
+      b.classList.remove("active");
+      b.setAttribute("aria-pressed", "false");
+    });
     btn.classList.add("active");
+    btn.setAttribute("aria-pressed", "true");
     currentAgentMode = btn.getAttribute("data-mode");
   });
 });
 
 document.querySelectorAll("#reportStylePills .mode-pill").forEach((btn) => {
   if (btn.getAttribute("data-style") === currentReportStyle) {
-    document.querySelectorAll("#reportStylePills .mode-pill").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll("#reportStylePills .mode-pill").forEach((b) => {
+      b.classList.remove("active");
+      b.setAttribute("aria-pressed", "false");
+    });
     btn.classList.add("active");
+    btn.setAttribute("aria-pressed", "true");
   }
   btn.addEventListener("click", () => {
-    document.querySelectorAll("#reportStylePills .mode-pill").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll("#reportStylePills .mode-pill").forEach((b) => {
+      b.classList.remove("active");
+      b.setAttribute("aria-pressed", "false");
+    });
     btn.classList.add("active");
+    btn.setAttribute("aria-pressed", "true");
     currentReportStyle = btn.getAttribute("data-style") || "concise";
     localStorage.setItem("deepsight-report-style", currentReportStyle);
   });
