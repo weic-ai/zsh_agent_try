@@ -1079,7 +1079,6 @@ function renderUploadListFiltered() {
 
   box.innerHTML = visible
     .map((it) => {
-      const icon = it.kind === "image" ? "🖼" : "📄";
       const source = it.type === "file" ? "文件上传" : (it.type === "seed" ? "内置示例" : "文本导入");
       const folder = (it.category || "未分类").trim() || "未分类";
       const lookupId = it.doc_id || it.file_id || "";
@@ -1087,10 +1086,9 @@ function renderUploadListFiltered() {
       return `
         <div class="upload-item" data-view-id="${escapeHtml(lookupId)}" role="button" tabindex="0" title="点击查看内容">
           <input class="doc-check" type="checkbox" data-select-id="${escapeHtml(lookupId)}"${checked} aria-label="选择文档" />
-          <span class="upload-icon">${icon}</span>
           <div class="upload-item-main">
             <div class="upload-item-name" title="${escapeHtml(it.filename || "")}">${escapeHtml(it.filename || "未命名")}</div>
-            <div class="upload-item-meta">📁 ${escapeHtml(folder)} · ${source} · ${Number(it.chunks) || 0} 块</div>
+            <div class="upload-item-meta">${escapeHtml(folder)} · ${source} · ${Number(it.chunks) || 0} 块</div>
           </div>
           <div class="upload-actions">
             <button class="upload-view-btn" type="button" data-view-id="${escapeHtml(lookupId)}" title="查看内容">查看</button>
