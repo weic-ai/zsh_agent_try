@@ -1089,7 +1089,7 @@ function renderUploadListFiltered() {
           <input class="doc-check" type="checkbox" data-select-id="${escapeHtml(lookupId)}"${checked} aria-label="选择文档" />
           <span class="upload-icon">${icon}</span>
           <div class="upload-item-main">
-            <div class="upload-item-name" title="${escapeHtml(it.filename || "")}">[${escapeHtml(it.doc_id || "")}] ${escapeHtml(it.filename || "未命名")}</div>
+            <div class="upload-item-name" title="${escapeHtml(it.filename || "")}">${escapeHtml(it.filename || "未命名")}</div>
             <div class="upload-item-meta">📁 ${escapeHtml(folder)} · ${source} · ${Number(it.chunks) || 0} 块</div>
           </div>
           <div class="upload-actions">
@@ -1174,7 +1174,7 @@ async function openDocumentPreview(lookupId) {
 
   modal.classList.remove("hidden");
   titleEl.textContent = "加载中…";
-  idEl.textContent = lookupId;
+  if (idEl) idEl.textContent = "";
   metaEl.textContent = "正在读取知识库内容…";
   linkEl.classList.add("hidden");
   bodyEl.innerHTML = `<div class="empty-small">加载中…</div>`;
@@ -1186,7 +1186,7 @@ async function openDocumentPreview(lookupId) {
 
     const sourceLabel = data.type === "file" ? "文件上传" : (data.type === "seed" ? "内置示例" : "文本导入");
     titleEl.textContent = data.title || data.doc_id || "文档预览";
-    idEl.textContent = data.doc_id || lookupId;
+    if (idEl) idEl.textContent = "";
     metaEl.textContent = `📁 ${data.category || "未分类"} · ${sourceLabel} · 共 ${data.chunk_count || 0} 个知识块`;
 
     if (data.url) {
@@ -1212,10 +1212,10 @@ async function openDocumentPreview(lookupId) {
       parts.push(
         chunks
           .map(
-            (c) => `
+            (c, idx) => `
           <div class="preview-chunk-card">
             <div class="preview-chunk-head">
-              <span class="ev-id">[${escapeHtml(c.chunk_id)}]</span>
+              <span class="ev-id">${c.modality === "image" ? "视觉描述" : `片段 ${idx + 1}`}</span>
               <span class="muted-text">${escapeHtml(c.section || "")}</span>
             </div>
             <div class="preview-chunk-content">${escapeHtml(c.content || "")}</div>
