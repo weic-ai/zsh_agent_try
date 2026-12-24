@@ -1001,6 +1001,48 @@ async def create_folder(req: FolderCreateRequest) -> dict:
     return {"ok": True, "folder": name, "folders": runtime.all_folders()}
 
 
+@app.patch("/api/folders/{folder_name}")
+async def rename_folder(folder_name: str, req: FolderCreateRequest) -> dict:
+    """重命名知识库文件夹，并同步更新该文件夹下所有文档/图像的分组归属."""
+    await runtime.ensure_ready()
+    old_name = folder_name.strip()
+    new_name = req.name.strip()
+    if not old_name or old_name == "未分类":
+        raise HTTPException(status_code=400, detail="无法重命名默认分组")
+    if not new_name:
+        raise HTTPException(status_code=400, detail="新文件夹名称不能为空")
+    if old_name == new_name:
+        return {"ok": True, "old_name": old_name, "new_name": new_name, "folders": runtime.all_folders()}
+
+    updated = 0
+    runtime.folders = [new_name if f == old_name else f for f in runtime.folders]
+    if new_name not in runtime.folders:
+        runtime.folders.append(new_name)
+
+    for entry in UPLOAD_REGISTRY.values():
+        if (entry.get("category") or "").strip() == old_name:
+            entry["category"] = new_name
+            entry["updated_at"] = time.time()
+            updated += 1
+    for c in runtime.custom_chunks:
+        if str((c.metadata or {}).get("category") or "").strip() == old_name:
+            c.metadata["category"] = new_name
+            updated += 1
+    for ov in runtime.seed_overrides.values():
+        if ov.get("folder") == old_name:
+            ov["folder"] = new_name
+            updated += 1
+
+    runtime.sync_metadata_fast()
+    return {
+        "ok": True,
+        "old_name": old_name,
+        "new_name": new_name,
+        "updated": updated,
+        "folders": runtime.all_folders(),
+    }
+
+
 @app.delete("/api/folders/{folder_name}")
 async def delete_folder(folder_name: str) -> dict:
     """删除文件夹（仅取消分组，不会删除里面的文档，原文档归入「未分类」."""

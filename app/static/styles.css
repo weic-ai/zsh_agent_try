@@ -342,13 +342,26 @@ body {
   padding-bottom: 4px;
 }
 
+.sidebar-folder-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: var(--radius-pill);
+  transition: background var(--dur-fast) ease;
+}
+
+.sidebar-folder-row:hover {
+  background: var(--fill-2);
+}
+
 .sidebar-folder-btn {
   display: flex;
   align-items: center;
   gap: 10px;
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   min-height: 34px;
-  padding: 0 12px;
+  padding: 0 8px 0 12px;
   border: none;
   border-radius: var(--radius-pill);
   background: transparent;
@@ -357,11 +370,34 @@ body {
   font-size: var(--text-footnote);
   cursor: pointer;
   text-align: left;
-  transition: background var(--dur-fast) ease;
 }
 
-.sidebar-folder-btn:hover {
-  background: var(--fill-2);
+.sidebar-folder-rename {
+  flex: 0 0 auto;
+  border: none;
+  background: transparent;
+  color: var(--label-2);
+  cursor: pointer;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-pill);
+  font-size: 0.75rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  margin-right: 4px;
+  transition: opacity var(--dur-fast) ease, background var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.sidebar-folder-row:hover .sidebar-folder-rename,
+.sidebar-folder-row:focus-within .sidebar-folder-rename {
+  opacity: 1;
+}
+
+.sidebar-folder-rename:hover {
+  background: var(--fill-hover);
+  color: var(--label);
 }
 
 .sidebar-folder-name {

@@ -84,12 +84,15 @@ function syncFolderSelectors(folders) {
       elSidebarFolderList.innerHTML = allKbFolders
         .map(
           (f) => `
-          <button class="sidebar-folder-btn" type="button" data-sidebar-folder="${escapeHtml(f)}" title="打开文件夹「${escapeHtml(f)}」">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z" />
-            </svg>
-            <span class="sidebar-folder-name">${escapeHtml(f)}</span>
-          </button>`
+          <div class="sidebar-folder-row">
+            <button class="sidebar-folder-btn" type="button" data-sidebar-folder="${escapeHtml(f)}" title="打开文件夹「${escapeHtml(f)}」">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z" />
+              </svg>
+              <span class="sidebar-folder-name">${escapeHtml(f)}</span>
+            </button>
+            ${f !== "未分类" ? `<button class="sidebar-folder-rename" type="button" data-rename-folder="${escapeHtml(f)}" title="重命名文件夹「${escapeHtml(f)}」" aria-label="重命名文件夹">✎</button>` : ""}
+          </div>`
         )
         .join("");
     }
@@ -1026,6 +1029,7 @@ function updateBatchFolderBar() {
 
 function renderFolderTabs() {
   const tabsEl = document.getElementById("folderTabs");
+  const renameFolderBtn = document.getElementById("btnRenameActiveFolder");
   const delFolderBtn = document.getElementById("btnDeleteActiveFolder");
   if (!tabsEl) return;
 
@@ -1048,9 +1052,9 @@ function renderFolderTabs() {
   ];
   tabsEl.innerHTML = tabsHtml.join("");
 
-  if (delFolderBtn) {
-    delFolderBtn.classList.toggle("hidden", !activeFolderFilter || activeFolderFilter === "未分类");
-  }
+  const canManageActiveFolder = Boolean(activeFolderFilter && activeFolderFilter !== "未分类");
+  if (renameFolderBtn) renameFolderBtn.classList.toggle("hidden", !canManageActiveFolder);
+  if (delFolderBtn) delFolderBtn.classList.toggle("hidden", !canManageActiveFolder);
   const catInput = document.getElementById("docCatInput");
   if (catInput && activeFolderFilter) {
     catInput.value = activeFolderFilter;
@@ -1246,8 +1250,40 @@ const elBtnSidebarNewFolder = document.getElementById("btnSidebarNewFolder");
 if (elBtnSidebarNewFolder) {
   elBtnSidebarNewFolder.addEventListener("click", () => promptCreateFolder(true));
 }
+async function promptRenameFolder(oldName) {
+  if (!oldName || oldName === "未分类") return;
+  const raw = prompt(`将文件夹「${oldName}」重命名为：`, oldName);
+  if (raw === null) return;
+  const newName = raw.trim();
+  if (!newName || newName === oldName) return;
+  try {
+    const res = await apiFetch(`/api/folders/${encodeURIComponent(oldName)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: newName }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "重命名失败");
+    if (activeFolderFilter === oldName) activeFolderFilter = newName;
+    syncFolderSelectors(data.folders || []);
+    if (elResearchFolderSelect && elResearchFolderSelect.value === oldName) {
+      elResearchFolderSelect.value = newName;
+    }
+    await loadUploadList();
+    await refreshStatus();
+  } catch (err) {
+    alert(err.message);
+  }
+}
+
 if (elSidebarFolderList) {
   elSidebarFolderList.addEventListener("click", (e) => {
+    const renameBtn = e.target.closest("[data-rename-folder]");
+    if (renameBtn) {
+      e.stopPropagation();
+      promptRenameFolder(renameBtn.getAttribute("data-rename-folder"));
+      return;
+    }
     const btn = e.target.closest("[data-sidebar-folder]");
     if (!btn) return;
     activeFolderFilter = btn.getAttribute("data-sidebar-folder") || "";
@@ -1273,6 +1309,15 @@ if (elFolderTabs) {
 const elBtnNewFolder = document.getElementById("btnNewFolder");
 if (elBtnNewFolder) {
   elBtnNewFolder.addEventListener("click", () => promptCreateFolder(false));
+}
+
+const elBtnRenameActiveFolder = document.getElementById("btnRenameActiveFolder");
+if (elBtnRenameActiveFolder) {
+  elBtnRenameActiveFolder.addEventListener("click", () => {
+    if (activeFolderFilter && activeFolderFilter !== "未分类") {
+      promptRenameFolder(activeFolderFilter);
+    }
+  });
 }
 
 const elBtnDeleteActiveFolder = document.getElementById("btnDeleteActiveFolder");
