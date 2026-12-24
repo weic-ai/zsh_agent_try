@@ -1208,6 +1208,16 @@ input:focus,
   border-radius: 8px;
 }
 
+.btn-destructive {
+  background: var(--red-fill);
+  color: #ffffff;
+  border-radius: var(--radius-md);
+}
+
+.btn-destructive:hover:not(:disabled) {
+  opacity: 0.92;
+}
+
 .btn-destructive-text {
   color: var(--red-text);
 }
@@ -1795,8 +1805,14 @@ input:focus,
   background: var(--fill-hover);
 }
 
-#docEditModal {
+#docEditModal,
+#folderRenameModal,
+#folderDeleteModal {
   z-index: 66;
+}
+
+.modal-footer-wrap {
+  flex-wrap: wrap;
 }
 
 /* ================= Document Preview Modal ================= */

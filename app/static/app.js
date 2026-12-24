@@ -1071,7 +1071,7 @@ function renderUploadListFiltered() {
   if (!visible.length) {
     const msg = activeFolderFilter
       ? `文件夹「${escapeHtml(activeFolderFilter)}」中暂无资料，可勾选其他资料移入，或直接上传到此文件夹。`
-      : "当前知识库为空（0 文本 · 0 图像），可上传文件或点击右上「加载示例」";
+      : "当前知识库为空（0 文本 · 0 图像），点击下方按钮即可上传文件或粘贴文本入库。";
     box.innerHTML = `<div class="empty-small">${msg}</div>`;
     updateBatchFolderBar();
     return;
@@ -1110,7 +1110,6 @@ function renderUploadListFiltered() {
 async function loadUploadList() {
   const box = document.getElementById("uploadList");
   const countEl = document.getElementById("docListCount");
-  const restoreBtn = document.getElementById("btnRestoreSeeds");
   if (!box) return;
   box.innerHTML = `<div class="empty-small">加载中…</div>`;
   try {
@@ -1119,9 +1118,6 @@ async function loadUploadList() {
     if (!res.ok) throw new Error(data.detail || "加载失败");
     allKbItems = data.items || [];
     syncFolderSelectors(data.folders || []);
-    if (restoreBtn) {
-      restoreBtn.classList.toggle("hidden", !data.has_deleted_seeds);
-    }
     renderFolderTabs();
     renderUploadListFiltered();
   } catch (err) {
@@ -1250,17 +1246,47 @@ const elBtnSidebarNewFolder = document.getElementById("btnSidebarNewFolder");
 if (elBtnSidebarNewFolder) {
   elBtnSidebarNewFolder.addEventListener("click", () => promptCreateFolder(true));
 }
-async function promptRenameFolder(oldName) {
+let pendingRenameFolderOld = null;
+let pendingDeleteFolderName = null;
+
+function promptRenameFolder(oldName) {
   if (!oldName || oldName === "未分类") return;
-  const raw = prompt(`将文件夹「${oldName}」重命名为：`, oldName);
-  if (raw === null) return;
-  const newName = raw.trim();
-  if (!newName || newName === oldName) return;
+  pendingRenameFolderOld = oldName;
+  const modal = document.getElementById("folderRenameModal");
+  const tip = document.getElementById("folderRenameTip");
+  const input = document.getElementById("folderRenameInput");
+  if (!modal || !input) return;
+  if (tip) tip.textContent = `将文件夹「${oldName}」重命名为：`;
+  input.value = oldName;
+  modal.classList.remove("hidden");
+  setTimeout(() => {
+    input.focus();
+    input.select();
+  }, 30);
+}
+
+async function submitFolderRename() {
+  const oldName = pendingRenameFolderOld;
+  const input = document.getElementById("folderRenameInput");
+  const btn = document.getElementById("btnConfirmRenameFolder");
+  const modal = document.getElementById("folderRenameModal");
+  if (!oldName || !input) return;
+  const newName = input.value.trim();
+  if (!newName) {
+    alert("新文件夹名称不能为空");
+    input.focus();
+    return;
+  }
+  if (newName === oldName) {
+    if (modal) modal.classList.add("hidden");
+    return;
+  }
+  if (btn) btn.disabled = true;
   try {
-    const res = await apiFetch(`/api/folders/${encodeURIComponent(oldName)}`, {
-      method: "PATCH",
+    const res = await apiFetch("/api/folders/rename", {
+      method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: newName }),
+      body: JSON.stringify({ old_name: oldName, new_name: newName }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "重命名失败");
@@ -1269,11 +1295,60 @@ async function promptRenameFolder(oldName) {
     if (elResearchFolderSelect && elResearchFolderSelect.value === oldName) {
       elResearchFolderSelect.value = newName;
     }
+    if (modal) modal.classList.add("hidden");
+    pendingRenameFolderOld = null;
     await loadUploadList();
     await refreshStatus();
   } catch (err) {
     alert(err.message);
+  } finally {
+    if (btn) btn.disabled = false;
   }
+}
+
+async function executeDeleteFolder(folderName, deleteDocs) {
+  const modal = document.getElementById("folderDeleteModal");
+  const btnKeep = document.getElementById("btnDeleteFolderKeepDocs");
+  const btnWith = document.getElementById("btnDeleteFolderWithDocs");
+  if (btnKeep) btnKeep.disabled = true;
+  if (btnWith) btnWith.disabled = true;
+  try {
+    const res = await apiFetch("/api/folders/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: folderName, delete_docs: Boolean(deleteDocs) }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "删除失败");
+    if (modal) modal.classList.add("hidden");
+    pendingDeleteFolderName = null;
+    activeFolderFilter = "";
+    selectedDocIds.clear();
+    if (deleteDocs) startNewSession();
+    await loadUploadList();
+    await refreshStatus();
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    if (btnKeep) btnKeep.disabled = false;
+    if (btnWith) btnWith.disabled = false;
+  }
+}
+
+function openDeleteFolderDialog(folderName) {
+  if (!folderName || folderName === "未分类") return;
+  const count = allKbItems.filter((it) => ((it.category || "未分类").trim() || "未分类") === folderName).length;
+  if (count === 0) {
+    executeDeleteFolder(folderName, false);
+    return;
+  }
+  pendingDeleteFolderName = folderName;
+  const modal = document.getElementById("folderDeleteModal");
+  const tip = document.getElementById("folderDeleteTip");
+  if (tip) {
+    tip.textContent = `文件夹「${folderName}」内包含 ${count} 条资料。你可以仅删除文件夹（文件移入「未分类」），或连同文件夹内文件一起彻底删除。`;
+  }
+  if (modal) modal.classList.remove("hidden");
 }
 
 if (elSidebarFolderList) {
@@ -1320,22 +1395,38 @@ if (elBtnRenameActiveFolder) {
   });
 }
 
+const elBtnConfirmRenameFolder = document.getElementById("btnConfirmRenameFolder");
+if (elBtnConfirmRenameFolder) {
+  elBtnConfirmRenameFolder.addEventListener("click", submitFolderRename);
+}
+const elFolderRenameInput = document.getElementById("folderRenameInput");
+if (elFolderRenameInput) {
+  elFolderRenameInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      submitFolderRename();
+    }
+  });
+}
+
 const elBtnDeleteActiveFolder = document.getElementById("btnDeleteActiveFolder");
 if (elBtnDeleteActiveFolder) {
-  elBtnDeleteActiveFolder.addEventListener("click", async () => {
-    if (!activeFolderFilter || activeFolderFilter === "未分类") return;
-    if (!confirm(`删除文件夹「${activeFolderFilter}」？（仅取消分组，不会删除里面的文件，原文件会归入「未分类」）`)) return;
-    try {
-      const res = await apiFetch(`/api/folders/${encodeURIComponent(activeFolderFilter)}`, { method: "DELETE" });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "删除失败");
-      activeFolderFilter = "";
-      selectedDocIds.clear();
-      await loadUploadList();
-      await refreshStatus();
-    } catch (err) {
-      alert(err.message);
+  elBtnDeleteActiveFolder.addEventListener("click", () => {
+    if (activeFolderFilter && activeFolderFilter !== "未分类") {
+      openDeleteFolderDialog(activeFolderFilter);
     }
+  });
+}
+const elBtnDeleteFolderKeepDocs = document.getElementById("btnDeleteFolderKeepDocs");
+if (elBtnDeleteFolderKeepDocs) {
+  elBtnDeleteFolderKeepDocs.addEventListener("click", () => {
+    if (pendingDeleteFolderName) executeDeleteFolder(pendingDeleteFolderName, false);
+  });
+}
+const elBtnDeleteFolderWithDocs = document.getElementById("btnDeleteFolderWithDocs");
+if (elBtnDeleteFolderWithDocs) {
+  elBtnDeleteFolderWithDocs.addEventListener("click", () => {
+    if (pendingDeleteFolderName) executeDeleteFolder(pendingDeleteFolderName, true);
   });
 }
 
@@ -1430,7 +1521,7 @@ if (elBtnSaveDocEdit) {
 document.getElementById("btnRefreshDocs").addEventListener("click", loadUploadList);
 
 document.getElementById("btnClearAllDocs").addEventListener("click", async () => {
-  if (!confirm("确定清空知识库中的全部文档（含内置示例与上传文件）？当前对话也会自动开启新会话以彻底隔离旧文件上下文。")) return;
+  if (!confirm("确定清空知识库中的全部文档？当前对话也会自动开启新会话以彻底隔离旧文件上下文。")) return;
   const btn = document.getElementById("btnClearAllDocs");
   btn.disabled = true;
   try {
@@ -1440,22 +1531,6 @@ document.getElementById("btnClearAllDocs").addEventListener("click", async () =>
     activeFolderFilter = "";
     selectedDocIds.clear();
     startNewSession();
-    await loadUploadList();
-    await refreshStatus();
-  } catch (err) {
-    alert(err.message);
-  } finally {
-    btn.disabled = false;
-  }
-});
-
-document.getElementById("btnRestoreSeeds").addEventListener("click", async () => {
-  const btn = document.getElementById("btnRestoreSeeds");
-  btn.disabled = true;
-  try {
-    const res = await apiFetch("/api/kb/restore-seeds", { method: "POST" });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "恢复失败");
     await loadUploadList();
     await refreshStatus();
   } catch (err) {
@@ -1529,25 +1604,25 @@ elUploadListBox.addEventListener("keydown", (e) => {
   }
 });
 
-// 点击预览/编辑弹窗遮罩或按 Esc 关闭弹窗
+// 点击预览/编辑/文件夹弹窗遮罩或按 Esc 关闭弹窗
 const elDocPreviewModal = document.getElementById("docPreviewModal");
 const elDocEditModal = document.getElementById("docEditModal");
-if (elDocPreviewModal) {
-  elDocPreviewModal.addEventListener("click", (e) => {
-    if (e.target === elDocPreviewModal) elDocPreviewModal.classList.add("hidden");
-  });
-}
-if (elDocEditModal) {
-  elDocEditModal.addEventListener("click", (e) => {
-    if (e.target === elDocEditModal) elDocEditModal.classList.add("hidden");
-  });
-}
+const elFolderRenameModal = document.getElementById("folderRenameModal");
+const elFolderDeleteModal = document.getElementById("folderDeleteModal");
+[elDocPreviewModal, elDocEditModal, elFolderRenameModal, elFolderDeleteModal].forEach((m) => {
+  if (m) {
+    m.addEventListener("click", (e) => {
+      if (e.target === m) m.classList.add("hidden");
+    });
+  }
+});
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
-    if (elDocEditModal && !elDocEditModal.classList.contains("hidden")) {
-      elDocEditModal.classList.add("hidden");
-    } else if (elDocPreviewModal && !elDocPreviewModal.classList.contains("hidden")) {
-      elDocPreviewModal.classList.add("hidden");
+    for (const m of [elFolderDeleteModal, elFolderRenameModal, elDocEditModal, elDocPreviewModal]) {
+      if (m && !m.classList.contains("hidden")) {
+        m.classList.add("hidden");
+        break;
+      }
     }
   }
 });

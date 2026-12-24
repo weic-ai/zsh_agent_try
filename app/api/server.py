@@ -95,6 +95,16 @@ class FolderCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=60)
 
 
+class FolderRenameRequest(BaseModel):
+    old_name: str = Field(..., min_length=1, max_length=60)
+    new_name: str = Field(..., min_length=1, max_length=60)
+
+
+class FolderDeleteRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=60)
+    delete_docs: bool = Field(default=False)
+
+
 class ApiKeyUpdateRequest(BaseModel):
     api_key: str = Field(default="", max_length=256)
 
@@ -203,13 +213,11 @@ class LuminaRuntime:
         """汇总所有手动创建的文件夹与生效文档所在的文件夹列表."""
         found: set[str] = {f.strip() for f in self.folders if f.strip()}
         for entry in UPLOAD_REGISTRY.values():
-            cat = (entry.get("category") or "").strip()
-            if cat:
-                found.add(cat)
+            cat = (entry.get("category") or "upload").strip() or "未分类"
+            found.add(cat)
         for c in self.active_seed_chunks() + self.custom_chunks:
-            cat = str((c.metadata or {}).get("category") or "").strip()
-            if cat:
-                found.add(cat)
+            cat = str((c.metadata or {}).get("category") or "未分类").strip() or "未分类"
+            found.add(cat)
         return sorted(found)
 
     def sync_metadata_fast(self) -> None:
@@ -1001,67 +1009,142 @@ async def create_folder(req: FolderCreateRequest) -> dict:
     return {"ok": True, "folder": name, "folders": runtime.all_folders()}
 
 
-@app.patch("/api/folders/{folder_name}")
-async def rename_folder(folder_name: str, req: FolderCreateRequest) -> dict:
-    """重命名知识库文件夹，并同步更新该文件夹下所有文档/图像的分组归属."""
-    await runtime.ensure_ready()
-    old_name = folder_name.strip()
-    new_name = req.name.strip()
-    if not old_name or old_name == "未分类":
-        raise HTTPException(status_code=400, detail="无法重命名默认分组")
-    if not new_name:
+def _rename_folder_impl(old_name: str, new_name: str) -> dict:
+    old_clean = old_name.strip()
+    new_clean = new_name.strip()
+    if not old_clean or old_clean == "未分类":
+        raise HTTPException(status_code=400, detail="无法重命名默认分组「未分类」")
+    if not new_clean:
         raise HTTPException(status_code=400, detail="新文件夹名称不能为空")
-    if old_name == new_name:
-        return {"ok": True, "old_name": old_name, "new_name": new_name, "folders": runtime.all_folders()}
+    if old_clean == new_clean:
+        return {"ok": True, "old_name": old_clean, "new_name": new_clean, "updated": 0, "folders": runtime.all_folders()}
 
     updated = 0
-    runtime.folders = [new_name if f == old_name else f for f in runtime.folders]
-    if new_name not in runtime.folders:
-        runtime.folders.append(new_name)
+    runtime.folders = [new_clean if f == old_clean else f for f in runtime.folders]
+    if new_clean not in runtime.folders:
+        runtime.folders.append(new_clean)
 
     for entry in UPLOAD_REGISTRY.values():
-        if (entry.get("category") or "").strip() == old_name:
-            entry["category"] = new_name
+        cat = (entry.get("category") or "upload").strip() or "未分类"
+        if cat == old_clean:
+            entry["category"] = new_clean
             entry["updated_at"] = time.time()
             updated += 1
+
     for c in runtime.custom_chunks:
-        if str((c.metadata or {}).get("category") or "").strip() == old_name:
-            c.metadata["category"] = new_name
+        cat = str((c.metadata or {}).get("category") or "未分类").strip() or "未分类"
+        if cat == old_clean:
+            c.metadata["category"] = new_clean
             updated += 1
+
+    for sc in runtime.active_seed_chunks():
+        cat = str((sc.metadata or {}).get("category") or "未分类").strip() or "未分类"
+        if cat == old_clean:
+            runtime.seed_overrides.setdefault(sc.doc_id, {})["folder"] = new_clean
+            updated += 1
+
     for ov in runtime.seed_overrides.values():
-        if ov.get("folder") == old_name:
-            ov["folder"] = new_name
-            updated += 1
+        if (ov.get("folder") or "").strip() == old_clean:
+            ov["folder"] = new_clean
 
     runtime.sync_metadata_fast()
     return {
         "ok": True,
-        "old_name": old_name,
-        "new_name": new_name,
+        "old_name": old_clean,
+        "new_name": new_clean,
         "updated": updated,
         "folders": runtime.all_folders(),
     }
 
 
-@app.delete("/api/folders/{folder_name}")
-async def delete_folder(folder_name: str) -> dict:
-    """删除文件夹（仅取消分组，不会删除里面的文档，原文档归入「未分类」."""
-    await runtime.ensure_ready()
-    target = folder_name.strip()
+async def _delete_folder_impl(target_name: str, delete_docs: bool = False) -> dict:
+    target = target_name.strip()
     if not target or target == "未分类":
-        raise HTTPException(status_code=400, detail="无法删除默认分组")
+        raise HTTPException(status_code=400, detail="无法删除默认分组「未分类」")
+
     runtime.folders = [f for f in runtime.folders if f != target]
+    removed_docs = 0
+
+    if delete_docs:
+        # 连同文件夹内的所有文档/图像一起彻底删除
+        for fid, entry in list(UPLOAD_REGISTRY.items()):
+            cat = (entry.get("category") or "upload").strip() or "未分类"
+            if cat == target:
+                UPLOAD_REGISTRY.pop(fid, None)
+                _remove_upload_chunks(fid, entry)
+                _delete_upload_file(entry)
+                removed_docs += 1
+
+        before_custom = len(runtime.custom_chunks)
+        runtime.custom_chunks = [
+            c
+            for c in runtime.custom_chunks
+            if (str((c.metadata or {}).get("category") or "未分类").strip() or "未分类") != target
+        ]
+        if len(runtime.custom_chunks) < before_custom:
+            removed_docs += before_custom - len(runtime.custom_chunks)
+
+        for sc in runtime.active_seed_chunks():
+            cat = str((sc.metadata or {}).get("category") or "未分类").strip() or "未分类"
+            if cat == target:
+                runtime.deleted_seed_doc_ids.add(sc.doc_id)
+                runtime.seed_overrides.pop(sc.doc_id, None)
+                removed_docs += 1
+
+        await runtime.rebuild_index()
+        return {"ok": True, "deleted_docs": removed_docs, "folders": runtime.all_folders()}
+
+    # 仅取消文件夹分组，将其中所有文件（含上传文件、文本导入与示例文档）安全移入「未分类」
     for entry in UPLOAD_REGISTRY.values():
-        if (entry.get("category") or "").strip() == target:
+        cat = (entry.get("category") or "upload").strip() or "未分类"
+        if cat == target:
             entry["category"] = "未分类"
+            entry["updated_at"] = time.time()
+
     for c in runtime.custom_chunks:
-        if str((c.metadata or {}).get("category") or "").strip() == target:
+        cat = str((c.metadata or {}).get("category") or "未分类").strip() or "未分类"
+        if cat == target:
             c.metadata["category"] = "未分类"
+
+    for sc in runtime.active_seed_chunks():
+        cat = str((sc.metadata or {}).get("category") or "未分类").strip() or "未分类"
+        if cat == target:
+            runtime.seed_overrides.setdefault(sc.doc_id, {})["folder"] = "未分类"
+
     for ov in runtime.seed_overrides.values():
-        if ov.get("folder") == target:
+        if (ov.get("folder") or "").strip() == target:
             ov["folder"] = "未分类"
+
     runtime.sync_metadata_fast()
-    return {"ok": True, "folders": runtime.all_folders()}
+    return {"ok": True, "deleted_docs": 0, "folders": runtime.all_folders()}
+
+
+@app.post("/api/folders/rename")
+async def rename_folder_post(req: FolderRenameRequest) -> dict:
+    """通过 JSON 请求体重命名知识库文件夹（兼容含特殊字符或中文的文件夹名）."""
+    await runtime.ensure_ready()
+    return _rename_folder_impl(req.old_name, req.new_name)
+
+
+@app.post("/api/folders/delete")
+async def delete_folder_post(req: FolderDeleteRequest) -> dict:
+    """通过 JSON 请求体删除文件夹（支持仅取消分组或连同内部文件一起删除）."""
+    await runtime.ensure_ready()
+    return await _delete_folder_impl(req.name, delete_docs=req.delete_docs)
+
+
+@app.patch("/api/folders/{folder_name}")
+async def rename_folder(folder_name: str, req: FolderCreateRequest) -> dict:
+    """重命名知识库文件夹，并同步更新该文件夹下所有文档/图像的分组归属."""
+    await runtime.ensure_ready()
+    return _rename_folder_impl(folder_name, req.name)
+
+
+@app.delete("/api/folders/{folder_name}")
+async def delete_folder(folder_name: str, delete_docs: bool = False) -> dict:
+    """删除文件夹（默认仅取消分组、原文档归入「未分类」；delete_docs=true 时一并删除其中文件）."""
+    await runtime.ensure_ready()
+    return await _delete_folder_impl(folder_name, delete_docs=delete_docs)
 
 
 @app.get("/api/documents/{doc_id}")
