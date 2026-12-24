@@ -45,6 +45,13 @@ const elImgCountBadge = document.getElementById("imgCountBadge");
 const elComposerModelText = document.getElementById("composerModelText");
 const elBtnComposerModel = document.getElementById("btnComposerModel");
 const elBtnComposerKb = document.getElementById("btnComposerKb");
+const elAppShell = document.getElementById("appShell");
+const elSessionOverlay = document.getElementById("sessionOverlay");
+const elSidebarKbCount = document.getElementById("sidebarKbCount");
+const elSessionCountMeta = document.getElementById("sessionCountMeta");
+const elSessionSearchWrap = document.getElementById("sessionSearchWrap");
+const elSessionSearchInput = document.getElementById("sessionSearchInput");
+let sessionSearchQuery = "";
 
 function setWorkspaceMode(mode, persist = true) {
   const next = mode === "research" ? "research" : "chat";
@@ -139,21 +146,27 @@ function persistCurrentSession() {
 function renderSessionList() {
   const list = document.getElementById("sessionList");
   if (!list) return;
-  const sessions = readSessions().sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  const allSessions = readSessions().sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  if (elSessionCountMeta) elSessionCountMeta.textContent = String(allSessions.length);
+  const kw = sessionSearchQuery.trim().toLowerCase();
+  const sessions = kw
+    ? allSessions.filter((s) => (s.title || "").toLowerCase().includes(kw))
+    : allSessions;
+
   if (!sessions.length) {
-    list.innerHTML = `<div class="session-empty">暂无历史会话</div>`;
+    list.innerHTML = `<div class="session-empty">${kw ? "未找到匹配对话" : "暂无历史对话"}</div>`;
     return;
   }
   list.innerHTML = sessions.map((s) => {
     const turns = Math.floor((s.messages || []).length / 2);
     const active = s.id === currentSessionId ? " active" : "";
+    const metaTitle = `${s.title || "未命名会话"} (${formatSessionTime(s.updatedAt)} · ${turns} 轮)`;
     return `
-      <div class="session-item${active}" data-session-id="${escapeHtml(s.id)}" role="button" tabindex="0">
+      <div class="session-item${active}" data-session-id="${escapeHtml(s.id)}" role="button" tabindex="0" title="${escapeHtml(metaTitle)}">
         <div class="session-item-main">
           <div class="session-title">${escapeHtml(s.title || "未命名会话")}</div>
-          <div class="session-meta">${formatSessionTime(s.updatedAt)} · ${turns} 轮</div>
         </div>
-        <button class="session-del" type="button" data-delete-session="${escapeHtml(s.id)}" title="删除会话" aria-label="删除会话">🗑</button>
+        <button class="session-del" type="button" data-delete-session="${escapeHtml(s.id)}" title="删除对话" aria-label="删除对话">🗑</button>
       </div>`;
   }).join("");
 }
@@ -231,17 +244,38 @@ function deleteSession(id) {
   renderSessionList();
 }
 
+function isMobileViewport() {
+  return window.innerWidth <= 960;
+}
+
 function openSessionDrawer() {
   renderSessionList();
-  document.getElementById("sessionOverlay").classList.remove("hidden");
-  document.getElementById("sessionDrawer").classList.remove("hidden");
+  if (!elAppShell) return;
+  if (isMobileViewport()) {
+    elAppShell.classList.add("mobile-sidebar-open");
+    if (elSessionOverlay) elSessionOverlay.classList.remove("hidden");
+  } else {
+    elAppShell.classList.remove("sidebar-collapsed");
+    localStorage.setItem("lumina-sidebar-collapsed", "0");
+  }
 }
 
 function closeSessionDrawer() {
-  const overlay = document.getElementById("sessionOverlay");
-  const drawer = document.getElementById("sessionDrawer");
-  if (overlay) overlay.classList.add("hidden");
-  if (drawer) drawer.classList.add("hidden");
+  if (!elAppShell) return;
+  if (isMobileViewport()) {
+    elAppShell.classList.remove("mobile-sidebar-open");
+    if (elSessionOverlay) elSessionOverlay.classList.add("hidden");
+  }
+}
+
+function collapseSidebar() {
+  if (!elAppShell) return;
+  if (isMobileViewport()) {
+    closeSessionDrawer();
+  } else {
+    elAppShell.classList.add("sidebar-collapsed");
+    localStorage.setItem("lumina-sidebar-collapsed", "1");
+  }
 }
 
 function escapeHtml(str) {
@@ -392,7 +426,9 @@ async function refreshStatus() {
       elEngineBadge.classList.remove("live");
       if (elComposerModelText) elComposerModelText.textContent = "离线 Mock";
     }
-    elKbBadge.textContent = `${data.text_chunk_count} 文本 · ${data.image_chunk_count} 图像`;
+    const kbText = `${data.text_chunk_count} 文本 · ${data.image_chunk_count} 图像`;
+    elKbBadge.textContent = kbText;
+    if (elSidebarKbCount) elSidebarKbCount.textContent = kbText;
     allowKeyUpdate = data.allow_key_update !== false;
     const keyBtn = document.getElementById("btnOpenKey");
     if (keyBtn) keyBtn.classList.toggle("hidden", !allowKeyUpdate);
@@ -818,13 +854,54 @@ if (elBtnComposerModel) {
   });
 }
 
-// 会话管理交互
-document.getElementById("btnNewSession").addEventListener("click", startNewSession);
-document.getElementById("btnOpenSessions").addEventListener("click", openSessionDrawer);
-document.getElementById("btnCloseSessions").addEventListener("click", closeSessionDrawer);
-document.getElementById("sessionOverlay").addEventListener("click", closeSessionDrawer);
+// 侧边栏与历史对话管理交互
+document.getElementById("btnNewSession").addEventListener("click", () => {
+  startNewSession();
+  if (elQueryInput) elQueryInput.focus();
+});
 
-document.getElementById("sessionList").addEventListener("click", (e) => {
+const elBtnCollapseSidebar = document.getElementById("btnCollapseSidebar");
+if (elBtnCollapseSidebar) elBtnCollapseSidebar.addEventListener("click", collapseSidebar);
+const elBtnExpandSidebar = document.getElementById("btnExpandSidebar");
+if (elBtnExpandSidebar) elBtnExpandSidebar.addEventListener("click", openSessionDrawer);
+if (elSessionOverlay) elSessionOverlay.addEventListener("click", closeSessionDrawer);
+
+const elBtnSearchSessions = document.getElementById("btnSearchSessions");
+if (elBtnSearchSessions && elSessionSearchWrap && elSessionSearchInput) {
+  elBtnSearchSessions.addEventListener("click", () => {
+    const willShow = elSessionSearchWrap.classList.contains("hidden");
+    elSessionSearchWrap.classList.toggle("hidden", !willShow);
+    elBtnSearchSessions.setAttribute("aria-expanded", willShow ? "true" : "false");
+    if (willShow) {
+      elSessionSearchInput.focus();
+    } else {
+      sessionSearchQuery = "";
+      elSessionSearchInput.value = "";
+      renderSessionList();
+    }
+  });
+  elSessionSearchInput.addEventListener("input", () => {
+    sessionSearchQuery = elSessionSearchInput.value;
+    renderSessionList();
+  });
+}
+
+// 快捷键 Ctrl+Shift+O / Cmd+Shift+O 发起新对话
+document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "o") {
+    e.preventDefault();
+    startNewSession();
+    if (elQueryInput) elQueryInput.focus();
+  }
+});
+
+// 恢复桌面端侧边栏收起偏好
+if (!isMobileViewport() && localStorage.getItem("lumina-sidebar-collapsed") === "1" && elAppShell) {
+  elAppShell.classList.add("sidebar-collapsed");
+}
+
+const elSessionListBox = document.getElementById("sessionList");
+elSessionListBox.addEventListener("click", (e) => {
   const del = e.target.closest("[data-delete-session]");
   if (del) {
     e.stopPropagation();
@@ -833,6 +910,15 @@ document.getElementById("sessionList").addEventListener("click", (e) => {
   }
   const item = e.target.closest(".session-item");
   if (item) loadSession(item.getAttribute("data-session-id"));
+});
+elSessionListBox.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" || e.key === " ") {
+    const item = e.target.closest(".session-item");
+    if (item && !e.target.closest("[data-delete-session]")) {
+      e.preventDefault();
+      loadSession(item.getAttribute("data-session-id"));
+    }
+  }
 });
 
 // 点击报告角标自动切到「检索资料」模式并高亮右侧证据卡片
