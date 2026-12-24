@@ -37,7 +37,7 @@ python launch_web.py
 
 浏览器打开 `http://127.0.0.1:8000`。
 
-右上角「历史」打开会话抽屉：支持新建、切换、删除历史会话。会话自动保存在本机浏览器（键 `lumina-sessions`，最多保留 30 个），刷新后恢复上次会话；数据不跨设备同步。
+左侧边栏支持新建、搜索、切换、删除历史会话与知识库文件夹管理。会话与增量向量缓存均持久化在服务端 SQLite（`data/lumina.db`，WAL 模式），手机与电脑登录同一站点实时互通。
 
 ### 2.3 运行模式
 
@@ -52,9 +52,10 @@ python launch_web.py
 ### 2.4 分阶段演示脚本
 
 ```bash
-python examples/stage1_demo.py   # 工具反射、参数自纠错、并发、Tracing
-python examples/stage2_rag_demo.py  # BM25 vs 向量 vs RRF 对比
-python examples/stage3_agent_demo.py  # StateGraph 四节点 + 引用核验
+python examples/stage1_demo.py          # 工具反射、参数自纠错、并发、Tracing
+python examples/stage2_rag_demo.py      # BM25 vs 向量 vs RRF 对比
+python examples/stage3_agent_demo.py    # StateGraph 四节点 + 引用核验
+python examples/stress_test_large_kb.py # ~5,000 块大规模注入压测与 Recall@5 / QPS 评测基准
 ```
 
 ---

@@ -37,6 +37,48 @@ class SemanticChunker:
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
 
+    _SPLIT_PUNCT = ("\n", "。", "！", "？", "；", ". ", "! ", "? ", "; ", "，", ", ", " ")
+
+    def _split_oversized_text(self, text: str) -> list[str]:
+        """当单个自然段超出 chunk_size（如无换行的数万字日志或 PDF 长段）时，优先按句号/分号/空格安全切分并保留重叠窗口."""
+        cleaned = text.strip()
+        if len(cleaned) <= self.chunk_size:
+            return [cleaned] if cleaned else []
+
+        pieces: list[str] = []
+        start = 0
+        n = len(cleaned)
+        min_cut_offset = max(self.chunk_overlap + 16, self.chunk_size // 2)
+
+        while start < n:
+            if n - start <= self.chunk_size:
+                tail = cleaned[start:].strip()
+                if tail:
+                    pieces.append(tail)
+                break
+
+            window_end = start + self.chunk_size
+            cut = -1
+            search_from = start + min_cut_offset
+            for sep in self._SPLIT_PUNCT:
+                pos = cleaned.rfind(sep, search_from, window_end + 1)
+                if pos != -1:
+                    cut = pos + len(sep)
+                    break
+            if cut <= start:
+                cut = window_end
+
+            segment = cleaned[start:cut].strip()
+            if segment:
+                pieces.append(segment)
+
+            next_start = cut - self.chunk_overlap if self.chunk_overlap > 0 else cut
+            if next_start <= start:
+                next_start = cut
+            start = next_start
+
+        return pieces
+
     def chunk_document(
         self,
         doc_id: str,
@@ -97,14 +139,24 @@ class SemanticChunker:
                 current_section = new_heading
                 continue
 
-            if not buffer:
-                buffer = para
-            elif len(buffer) + 1 + len(para) <= self.chunk_size:
-                buffer = f"{buffer}\n{para}"
-            else:
-                _flush(buffer)
-                overlap_tail = buffer[-self.chunk_overlap :] if self.chunk_overlap > 0 else ""
-                buffer = f"{overlap_tail}\n{para}".strip()
+            for sub_para in self._split_oversized_text(para):
+                if not buffer:
+                    buffer = sub_para
+                elif len(buffer) + 1 + len(sub_para) <= self.chunk_size:
+                    buffer = f"{buffer}\n{sub_para}"
+                else:
+                    _flush(buffer)
+                    overlap_tail = buffer[-self.chunk_overlap :] if self.chunk_overlap > 0 else ""
+                    combined = f"{overlap_tail}\n{sub_para}".strip()
+                    if len(combined) <= self.chunk_size:
+                        buffer = combined
+                    else:
+                        for piece in self._split_oversized_text(combined):
+                            if len(piece) < self.chunk_size:
+                                buffer = piece
+                            else:
+                                _flush(piece)
+                                buffer = ""
 
         if buffer:
             _flush(buffer)

@@ -26,7 +26,7 @@ from app.agent.chat_agent import GeneralChatAgent, IntentRouter
 from app.agent.deep_research import DeepResearchAgent
 from app.api.assets import SVG_ASSETS
 from app.core.config import LLMConfig
-from app.core.database import SessionStore
+from app.core.database import EmbeddingCacheStore, SessionStore
 from app.core.llm_client import AsyncLLMClient
 from app.core.trace import TraceCollector
 from app.rag.chunker import DocumentChunk, SemanticChunker
@@ -260,7 +260,10 @@ class LuminaRuntime:
             self._initialized = True
 
     async def rebuild_index(self) -> None:
-        self.llm_client = AsyncLLMClient(LLMConfig.from_env())
+        self.llm_client = AsyncLLMClient(
+            LLMConfig.from_env(),
+            embedding_cache=_embedding_cache(),
+        )
         self.retriever = HybridMultimodalRetriever(llm_client=self.llm_client, rrf_k=60)
         all_chunks = self.active_seed_chunks() + self.custom_chunks
         await self.retriever.index_chunks(all_chunks)
@@ -272,8 +275,20 @@ class LuminaRuntime:
 
 # 确保 .env 中的访问令牌/限流配置在读取前已加载（不覆盖已有环境变量）
 LLMConfig._load_local_dotenv()
-runtime = LuminaRuntime()
 _SESSION_STORE_CACHE: dict[Path, SessionStore] = {}
+_EMBED_CACHE_POOL: dict[Path, EmbeddingCacheStore] = {}
+
+
+def _embedding_cache() -> EmbeddingCacheStore:
+    db_path = Path(SESSION_DB_PATH)
+    cache = _EMBED_CACHE_POOL.get(db_path)
+    if cache is None:
+        cache = EmbeddingCacheStore(db_path=db_path)
+        _EMBED_CACHE_POOL[db_path] = cache
+    return cache
+
+
+runtime = LuminaRuntime()
 
 
 def _session_store() -> SessionStore:
@@ -639,6 +654,7 @@ async def get_status() -> dict:
         "text_chunk_count": len(text_chunks),
         "image_chunk_count": len(img_chunks),
         "folders": runtime.all_folders(),
+        "knowledge_items_truncated": len(runtime.retriever.chunks) > 50,
         "knowledge_items": [
             {
                 "chunk_id": c.chunk_id,
@@ -650,7 +666,7 @@ async def get_status() -> dict:
                 "path": c.metadata.get("path", ""),
                 "preview": c.content[:140],
             }
-            for c in runtime.retriever.chunks
+            for c in runtime.retriever.chunks[:50]
         ],
     }
 
@@ -658,7 +674,7 @@ async def get_status() -> dict:
 @app.post("/api/documents")
 async def ingest_document(req: DocumentIngestRequest) -> dict:
     await runtime.ensure_ready()
-    doc_id = f"USR-{uuid.uuid4().hex[:4].upper()}"
+    doc_id = f"USR-{uuid.uuid4().hex[:8].upper()}"
     new_chunks = runtime.chunker.chunk_document(
         doc_id=doc_id,
         title=req.title.strip(),
@@ -694,7 +710,7 @@ async def upload_file(
         raise HTTPException(status_code=400, detail=f"不支持的文件类型 {ext}，支持: {', '.join(sorted(SUPPORTED_EXTS))}")
     data = await _read_upload_limited(file)
 
-    file_id = uuid.uuid4().hex[:10]
+    file_id = uuid.uuid4().hex[:12]
     saved_name = f"{file_id}{ext}"
     (UPLOAD_DIR / saved_name).write_bytes(data)
     kind = file_kind(filename)
@@ -703,7 +719,7 @@ async def upload_file(
 
     if kind == "image":
         data_uri = image_to_data_uri(data, filename)
-        img_id = f"IMG-U{file_id[:4].upper()}"
+        img_id = f"IMG-U{file_id[:8].upper()}"
         UPLOAD_REGISTRY[file_id] = {
             "filename": filename,
             "kind": kind,
@@ -725,7 +741,7 @@ async def upload_file(
                     chunk_id=img_id,
                     doc_id=img_id,
                     title=f"用户上传图片：{filename}",
-                    content=f"【图像资产 | {category}】{caption}",
+                    content=f"【图像资产 | {category} | {filename}】{caption}",
                     modality="image",
                     metadata={"category": category, "path": public_path},
                 )
@@ -742,7 +758,7 @@ async def upload_file(
         raise HTTPException(status_code=400, detail=detail) from exc
     if len(text) < 5:
         raise HTTPException(status_code=400, detail="未能从文件中抽取到有效文字（扫描版 PDF 请转为图片上传）")
-    doc_id = f"USR-{file_id[:4].upper()}"
+    doc_id = f"USR-{file_id[:8].upper()}"
     UPLOAD_REGISTRY[file_id] = {
         "filename": filename,
         "kind": kind,
@@ -797,13 +813,13 @@ async def update_uploaded_file(
                 [data_uri],
             )
             caption = desc_resp.content.strip() or filename
-            img_id = f"IMG-U{file_id[:4].upper()}"
+            img_id = entry.get("chunk_id") or entry.get("doc_id") or f"IMG-U{file_id[:8].upper()}"
             new_chunks.append(
                 DocumentChunk(
                     chunk_id=img_id,
                     doc_id=img_id,
                     title=f"用户上传图片：{filename}",
-                    content=f"【图像资产 | {category}】{caption}",
+                    content=f"【图像资产 | {category} | {filename}】{caption}",
                     modality="image",
                     metadata={"category": category, "path": f"/uploads/{file_id}{ext}"},
                 )
@@ -817,7 +833,7 @@ async def update_uploaded_file(
             raise HTTPException(status_code=400, detail=detail) from exc
         if len(text) < 5:
             raise HTTPException(status_code=400, detail="未能从文件中抽取到有效文字（扫描版 PDF 请转为图片上传）")
-        doc_id = f"USR-{file_id[:4].upper()}"
+        doc_id = entry.get("doc_id") or f"USR-{file_id[:8].upper()}"
         new_chunks = runtime.chunker.chunk_document(
             doc_id=doc_id,
             title=Path(filename).stem,
@@ -843,10 +859,10 @@ async def update_uploaded_file(
         "updated_at": now_ms,
     }
     if kind == "image":
-        img_id = f"IMG-U{file_id[:4].upper()}"
+        img_id = entry.get("chunk_id") or entry.get("doc_id") or f"IMG-U{file_id[:8].upper()}"
         new_entry.update({"data_uri": data_uri, "doc_id": img_id, "chunk_id": img_id})
     else:
-        new_entry["doc_id"] = f"USR-{file_id[:4].upper()}"
+        new_entry["doc_id"] = entry.get("doc_id") or f"USR-{file_id[:8].upper()}"
     UPLOAD_REGISTRY[file_id] = new_entry
     runtime.custom_chunks.extend(new_chunks)
     await runtime.rebuild_index()

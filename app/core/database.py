@@ -8,12 +8,15 @@
 
 from __future__ import annotations
 
+import array
+from contextlib import contextmanager
+import hashlib
 import sqlite3
 import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 
 def _now_ms() -> int:
@@ -29,12 +32,17 @@ class SessionStore:
         self._lock = threading.RLock()
         self._initialized = False
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def ensure_schema(self) -> None:
         if self._initialized and self.db_path.is_file():
@@ -321,3 +329,132 @@ class SessionStore:
         with self._lock, self._connect() as conn:
             cur = conn.execute("DELETE FROM sessions")
             return cur.rowcount
+
+
+class EmbeddingCacheStore:
+    """基于内容 SHA-256 与 SQLite 二进制 float32 BLOB 的增量向量持久化缓存.
+
+    解决痛点：
+    - 大规模知识库新增/删除单篇文档或服务重启时，已计算过的切块直接毫秒级命中缓存，
+      零重复 Embedding API 调用，节省 99%+ 向量化耗时与 Token 成本。
+    """
+
+    def __init__(self, db_path: Path, max_mem_entries: int = 25000) -> None:
+        self.db_path = Path(db_path)
+        self.max_mem_entries = max_mem_entries
+        self._lock = threading.RLock()
+        self._initialized = False
+        self._mem_cache: dict[str, list[float]] = {}
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    def ensure_schema(self) -> None:
+        if self._initialized and self.db_path.is_file():
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA synchronous = NORMAL;")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS embedding_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    model TEXT NOT NULL,
+                    dim INTEGER NOT NULL,
+                    vec_blob BLOB NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                """
+            )
+            self._initialized = True
+
+    @staticmethod
+    def make_key(model: str, text: str) -> str:
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        return f"{model}:{digest}"
+
+    def get_many_by_keys(self, unique_keys: list[str]) -> dict[str, list[float]]:
+        """按预计算好的 cache_key 批量读取已缓存向量（避免重复计算 SHA-256）."""
+        if not unique_keys:
+            return {}
+        self.ensure_schema()
+        found: dict[str, list[float]] = {}
+        missing_keys: list[str] = []
+
+        with self._lock:
+            for k in unique_keys:
+                cached = self._mem_cache.get(k)
+                if cached is not None:
+                    found[k] = cached
+                else:
+                    missing_keys.append(k)
+
+            if missing_keys:
+                with self._connect() as conn:
+                    for i in range(0, len(missing_keys), 400):
+                        batch = missing_keys[i : i + 400]
+                        placeholders = ",".join("?" for _ in batch)
+                        rows = conn.execute(
+                            f"SELECT cache_key, vec_blob FROM embedding_cache WHERE cache_key IN ({placeholders})",
+                            batch,
+                        ).fetchall()
+                        for k, blob in rows:
+                            arr = array.array("f")
+                            arr.frombytes(blob)
+                            vec = arr.tolist()
+                            found[k] = vec
+                            if len(self._mem_cache) < self.max_mem_entries:
+                                self._mem_cache[k] = vec
+
+        return found
+
+    def get_many(self, model: str, texts: list[str]) -> dict[str, list[float]]:
+        if not texts:
+            return {}
+        unique_keys = list(dict.fromkeys(self.make_key(model, t) for t in texts))
+        return self.get_many_by_keys(unique_keys)
+
+    def put_many(self, model: str, items: list[tuple[str, list[float]]]) -> None:
+        """批量写入新计算的向量."""
+        if not items:
+            return
+        self.ensure_schema()
+        now = _now_ms()
+        rows: list[tuple[str, str, int, bytes, int]] = []
+
+        with self._lock:
+            if len(self._mem_cache) + len(items) > self.max_mem_entries:
+                self._mem_cache.clear()
+            seen: set[str] = set()
+            for text, vec in items:
+                if not vec:
+                    continue
+                k = self.make_key(model, text)
+                if k in seen:
+                    continue
+                seen.add(k)
+                self._mem_cache[k] = vec
+                blob = array.array("f", vec).tobytes()
+                rows.append((k, model, len(vec), blob, now))
+
+            if rows:
+                with self._connect() as conn:
+                    conn.executemany(
+                        """
+                        INSERT INTO embedding_cache (cache_key, model, dim, vec_blob, updated_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(cache_key) DO UPDATE SET
+                            dim = excluded.dim,
+                            vec_blob = excluded.vec_blob,
+                            updated_at = excluded.updated_at
+                        """,
+                        rows,
+                    )
+

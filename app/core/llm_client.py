@@ -17,11 +17,13 @@ import threading
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 import certifi
 
 from app.core.config import LLMConfig
+from app.core.database import EmbeddingCacheStore
 from app.core.trace import TraceCollector
 
 
@@ -74,9 +76,20 @@ async def _emit_token(on_token: Callable[[str], Any] | None, piece: str) -> None
 class AsyncLLMClient:
     """支持多供应商路由、指数退避重试与 Span 级链路追踪的异步大模型客户端."""
 
-    def __init__(self, config: LLMConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: LLMConfig | None = None,
+        embedding_cache: EmbeddingCacheStore | None = None,
+    ) -> None:
         self.config = config or LLMConfig.from_env()
         self._ssl_ctx = ssl.create_default_context()
+        self.embedding_cache = embedding_cache
+
+    def attach_embedding_cache(self, target: EmbeddingCacheStore | Path) -> None:
+        if isinstance(target, EmbeddingCacheStore):
+            self.embedding_cache = target
+        else:
+            self.embedding_cache = EmbeddingCacheStore(Path(target))
 
     async def chat(
         self,
@@ -541,36 +554,78 @@ class AsyncLLMClient:
             on_token=on_token,
         )
 
+    async def embed_with_cache(
+        self,
+        texts: list[str],
+        raw_embed_fn: Callable[[list[str]], Any],
+        tracer: TraceCollector | None = None,
+    ) -> list[list[float]]:
+        """带内容哈希持久化的增量向量化包装器：仅对未命中缓存的新文本发起底层向量计算."""
+        if not texts:
+            return []
+        cache = self.embedding_cache
+        model_tag = f"{self.config.provider}:{self.config.embedding_model}"
+        if cache is None:
+            res = raw_embed_fn(texts)
+            return await res if inspect.isawaitable(res) else res
+
+        keys = [cache.make_key(model_tag, t) for t in texts]
+        unique_keys = list(dict.fromkeys(keys))
+        cached_map = await asyncio.to_thread(cache.get_many_by_keys, unique_keys)
+        missing_texts: list[str] = []
+        missing_keys: list[str] = []
+        missing_seen: set[str] = set()
+        for t, k in zip(texts, keys):
+            if k not in cached_map and k not in missing_seen:
+                missing_seen.add(k)
+                missing_texts.append(t)
+                missing_keys.append(k)
+
+        if missing_texts:
+            res = raw_embed_fn(missing_texts)
+            fresh_vecs: list[list[float]] = await res if inspect.isawaitable(res) else res
+            to_save: list[tuple[str, list[float]]] = []
+            for t, k, v in zip(missing_texts, missing_keys, fresh_vecs):
+                cached_map[k] = v
+                to_save.append((t, v))
+            await asyncio.to_thread(cache.put_many, model_tag, to_save)
+
+        return [cached_map[k] for k in keys]
+
     async def embed(
         self,
         texts: list[str],
         tracer: TraceCollector | None = None,
     ) -> list[list[float]]:
-        """批量获取文本稠密向量表示（默认使用阿里云百炼 qwen3.7-text-embedding 1024 维向量）."""
+        """批量获取文本稠密向量表示（支持 SQLite + 内存增量缓存，默认百炼 qwen3.7-text-embedding）."""
         if not texts:
             return []
 
-        async def _do_embed() -> tuple[list[list[float]], int]:
+        total_tokens = 0
+
+        async def _compute_uncached(subset: list[str]) -> list[list[float]]:
+            nonlocal total_tokens
+            if not subset:
+                return []
             if self.config.provider == "mock":
-                return self._mock_embed(texts), sum(len(t) for t in texts)
+                total_tokens += sum(len(t) for t in subset)
+                return self._mock_embed(subset)
 
             url = f"{self.config.base_url.rstrip('/')}/embeddings"
             headers = {
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {self.config.api_key}",
             }
-            # 阿里云百炼单次 embedding 建议分批（每批 <= 10 条）保证稳定性
             all_vecs: list[list[float]] = []
-            total_tokens = 0
             batch_size = 10
-            for i in range(0, len(texts), batch_size):
-                batch = texts[i : i + batch_size]
+            for i in range(0, len(subset), batch_size):
+                batch = subset[i : i + batch_size]
                 body = json.dumps({"model": self.config.embedding_model, "input": batch}).encode("utf-8")
                 raw = await asyncio.to_thread(self._sync_post, url, body, headers)
                 items = sorted(raw["data"], key=lambda item: item["index"])
                 all_vecs.extend(item["embedding"] for item in items)
                 total_tokens += int((raw.get("usage") or {}).get("prompt_tokens", 0))
-            return all_vecs, total_tokens
+            return all_vecs
 
         if tracer is not None:
             with tracer.start_span(
@@ -578,11 +633,10 @@ class AsyncLLMClient:
                 kind="rag",
                 batch_count=len(texts),
             ) as span:
-                vecs, tok = await _do_embed()
-                span.prompt_tokens = tok
+                vecs = await self.embed_with_cache(texts, raw_embed_fn=_compute_uncached, tracer=tracer)
+                span.prompt_tokens = total_tokens
                 return vecs
-        vecs, _ = await _do_embed()
-        return vecs
+        return await self.embed_with_cache(texts, raw_embed_fn=_compute_uncached, tracer=tracer)
 
     @staticmethod
     def _mock_embed(texts: list[str], dim: int = 64) -> list[list[float]]:

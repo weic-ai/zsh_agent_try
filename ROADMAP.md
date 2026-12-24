@@ -31,5 +31,5 @@ User Query
 - [x] **Stage 2：多模态混合 RAG 检索引擎（语义分块 + BM25 + 稠密向量 + RRF 融合）**（`app/rag/`, `app/tools/builtin.py`, `examples/stage2_rag_demo.py`）
 - [x] **Stage 3：从零手写有向图状态机引擎（`StateGraph`）与多步并发研究循环**（`app/agent/state_graph.py`, `app/agent/deep_research.py`）
 - [x] **Stage 4：Critic 证据核查、防死循环熔断与强制引用溯源（Anti-Hallucination）**（`examples/stage3_agent_demo.py`）
-- [x] **Stage 5：FastAPI + SSE 实时流式推理接口与可视化前端工作台**（`app/api/server.py`, `app/static/`, `launch_web.py`, `Dockerfile`）
-- [ ] **Stage 6：基准评测集（Eval Benchmark：Recall@K / 引用准确率）与自动化测试**
+- [x] **Stage 5：FastAPI + SSE 实时流式推理接口与可视化前端工作台**（`app/api/server.py`, `app/core/database.py`, `app/static/`, `launch_web.py`, `Dockerfile`）
+- [x] **Stage 6：大规模知识库压力测试与基准评测集（Eval Benchmark：Recall@K / MRR / QPS / 增量缓存）**（`examples/stress_test_large_kb.py`）

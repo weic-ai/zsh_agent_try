@@ -14,27 +14,51 @@
 
 from __future__ import annotations
 
+import heapq
 import math
 import re
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
+try:
+    import numpy as np
+
+    _HAS_NUMPY = True
+except ImportError:  # pragma: no cover
+    np = None  # type: ignore[assignment]
+    _HAS_NUMPY = False
+
 from app.core.llm_client import AsyncLLMClient
 from app.core.trace import TraceCollector
 from app.rag.chunker import DocumentChunk
 
-_ASCII_TOKEN_RE = re.compile(r"[a-z0-9_]+(?:-[a-z0-9_]+)*")
+_ASCII_COMPOUND_RE = re.compile(r"[a-z0-9_]+(?:[-./][a-z0-9_]+)*")
+_ASCII_SUBPART_RE = re.compile(r"[a-z0-9_]{2,}")
 _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_CJK_STOP_SINGLETONS = frozenset("的了是在和与或及对为中有就都而并把被请吗呢吧啊")
+
+
+def _chunk_searchable_text(chunk: DocumentChunk) -> str:
+    """统一拼接文档/图片标题与正文内容，确保 BM25 与稠密向量索引均能命中文件名与标题语义."""
+    if chunk.title and chunk.title not in chunk.content:
+        return f"{chunk.title}\n{chunk.content}"
+    return chunk.content
 
 
 def mixed_tokenize(text: str) -> list[str]:
-    """零第三方编译依赖的中英混合分词器：保留完整英文术语/错误码，同时提取中文单字与二元词组 (Bigram)."""
+    """零编译依赖的中英混合分词器：保留完整复合标识符（如 ERR-HNSW-8820）并同步拆分字词子项，提取中文单字与二元词组."""
     lowered = text.lower()
-    ascii_tokens = _ASCII_TOKEN_RE.findall(lowered)
+    ascii_tokens = _ASCII_COMPOUND_RE.findall(lowered)
+    sub_tokens: list[str] = []
+    for tok in ascii_tokens:
+        if "-" in tok or "." in tok or "/" in tok:
+            sub_tokens.extend(_ASCII_SUBPART_RE.findall(tok))
+
     cjk_chars = _CJK_CHAR_RE.findall(lowered)
     cjk_bigrams = [cjk_chars[i] + cjk_chars[i + 1] for i in range(len(cjk_chars) - 1)]
-    return ascii_tokens + cjk_chars + cjk_bigrams
+    cjk_unigrams = [ch for ch in cjk_chars if ch not in _CJK_STOP_SINGLETONS]
+    return ascii_tokens + sub_tokens + cjk_unigrams + cjk_bigrams
 
 
 @dataclass
@@ -46,38 +70,58 @@ class ScoredChunk:
 
 
 class BM25Index:
-    """手写标准 Okapi BM25 稀疏倒排评分器 (k1=1.5, b=0.75)."""
+    """基于预计算倒排表 (Inverted Posting Lists) 的高性能 Okapi BM25 稀疏检索引擎 (k1=1.5, b=0.75)."""
 
     def __init__(self, k1: float = 1.5, b: float = 0.75) -> None:
         self.k1 = k1
         self.b = b
-        self._chunks: list[DocumentChunk] = []
-        self._doc_tfs: list[Counter[str]] = []
-        self._doc_lens: list[int] = []
+        self._n_docs: int = 0
         self._avgdl: float = 1.0
         self._idf: dict[str, float] = {}
+        # term -> [(doc_idx, precomputed_bm25_term_weight), ...]
+        self._postings: dict[str, list[tuple[int, float]]] = {}
 
     def build(self, chunks: list[DocumentChunk]) -> None:
-        self._chunks = list(chunks)
-        self._doc_tfs = []
-        self._doc_lens = []
+        n_docs = len(chunks)
+        self._n_docs = n_docs
+        self._postings = {}
+        self._idf = {}
+        if n_docs == 0:
+            self._avgdl = 1.0
+            return
+
+        doc_tfs: list[Counter[str]] = []
+        doc_lens: list[int] = []
         df: Counter[str] = Counter()
 
-        for chunk in self._chunks:
-            tokens = mixed_tokenize(chunk.content)
+        for chunk in chunks:
+            tokens = mixed_tokenize(_chunk_searchable_text(chunk))
             tf = Counter(tokens)
-            self._doc_tfs.append(tf)
-            self._doc_lens.append(len(tokens))
+            doc_tfs.append(tf)
+            doc_lens.append(len(tokens))
             for term in tf.keys():
                 df[term] += 1
 
-        n_docs = len(self._chunks)
-        self._avgdl = (sum(self._doc_lens) / n_docs) if n_docs else 1.0
+        avgdl = (sum(doc_lens) / n_docs) or 1.0
+        self._avgdl = avgdl
+        k1 = self.k1
+        b = self.b
+
         # Lucene 改进版非负 IDF 公式: ln(1 + (N - df + 0.5) / (df + 0.5))
-        self._idf = {
+        idf_map = {
             term: math.log(1.0 + (n_docs - freq + 0.5) / (freq + 0.5))
             for term, freq in df.items()
         }
+        self._idf = idf_map
+
+        postings: dict[str, list[tuple[int, float]]] = {term: [] for term in idf_map}
+        for doc_idx, tf in enumerate(doc_tfs):
+            norm_k = k1 * (1.0 - b + b * (doc_lens[doc_idx] / avgdl))
+            for term, freq in tf.items():
+                w = idf_map[term] * (freq * (k1 + 1.0)) / (freq + norm_k)
+                if w > 0.0:
+                    postings[term].append((doc_idx, w))
+        self._postings = postings
 
     def search(
         self,
@@ -85,33 +129,58 @@ class BM25Index:
         top_k: int = 10,
         allowed_indices: set[int] | None = None,
     ) -> list[tuple[int, float]]:
-        q_terms = mixed_tokenize(query)
-        scored: list[tuple[int, float]] = []
+        if self._n_docs == 0 or top_k <= 0:
+            return []
+        q_counts = Counter(mixed_tokenize(query))
+        if not q_counts:
+            return []
 
-        for idx, tf in enumerate(self._doc_tfs):
-            if allowed_indices is not None and idx not in allowed_indices:
-                continue
-            dl = self._doc_lens[idx]
-            score = 0.0
-            for term in q_terms:
-                freq = tf.get(term, 0)
-                if freq == 0:
+        use_filter = allowed_indices is not None and len(allowed_indices) < self._n_docs
+        if use_filter and not allowed_indices:
+            return []
+
+        acc: dict[int, float] = {}
+        postings_map = self._postings
+        if use_filter and allowed_indices is not None:
+            for term, q_mult in q_counts.items():
+                plist = postings_map.get(term)
+                if not plist:
                     continue
-                idf = self._idf.get(term, 0.0)
-                denom = freq + self.k1 * (1.0 - self.b + self.b * (dl / self._avgdl))
-                score += idf * (freq * (self.k1 + 1.0)) / denom
-            if score > 0.0:
-                scored.append((idx, score))
+                if q_mult == 1:
+                    for doc_idx, w in plist:
+                        if doc_idx in allowed_indices:
+                            acc[doc_idx] = acc.get(doc_idx, 0.0) + w
+                else:
+                    qf = float(q_mult)
+                    for doc_idx, w in plist:
+                        if doc_idx in allowed_indices:
+                            acc[doc_idx] = acc.get(doc_idx, 0.0) + w * qf
+        else:
+            for term, q_mult in q_counts.items():
+                plist = postings_map.get(term)
+                if not plist:
+                    continue
+                if q_mult == 1:
+                    for doc_idx, w in plist:
+                        acc[doc_idx] = acc.get(doc_idx, 0.0) + w
+                else:
+                    qf = float(q_mult)
+                    for doc_idx, w in plist:
+                        acc[doc_idx] = acc.get(doc_idx, 0.0) + w * qf
 
-        scored.sort(key=lambda item: item[1], reverse=True)
-        return scored[:top_k]
+        if not acc:
+            return []
+        if len(acc) <= top_k:
+            return sorted(acc.items(), key=lambda item: item[1], reverse=True)
+        return heapq.nlargest(top_k, acc.items(), key=lambda item: item[1])
 
 
 class DenseVectorIndex:
-    """支持 L2 归一化余弦相似度计算与前置过滤的稠密向量索引."""
+    """支持 float32 矩阵加速（NumPy 可用时自动启用，纯 Python 兜底）的 L2 归一化余弦向量索引."""
 
     def __init__(self) -> None:
         self._vectors: list[list[float]] = []
+        self._matrix: Any = None  # np.ndarray[float32] of shape (N, D) when numpy is available
 
     @staticmethod
     def _normalize(vec: list[float]) -> list[float]:
@@ -119,7 +188,19 @@ class DenseVectorIndex:
         return [v / norm for v in vec]
 
     def build(self, vectors: list[list[float]]) -> None:
-        self._vectors = [self._normalize(v) for v in vectors]
+        if not vectors:
+            self._vectors = []
+            self._matrix = None
+            return
+        if _HAS_NUMPY and np is not None:
+            mat = np.asarray(vectors, dtype=np.float32)
+            norms = np.linalg.norm(mat, axis=1, keepdims=True)
+            norms[norms == 0.0] = 1.0
+            self._matrix = mat / norms
+            self._vectors = []
+        else:
+            self._matrix = None
+            self._vectors = [self._normalize(v) for v in vectors]
 
     def search(
         self,
@@ -127,17 +208,52 @@ class DenseVectorIndex:
         top_k: int = 10,
         allowed_indices: set[int] | None = None,
     ) -> list[tuple[int, float]]:
-        q = self._normalize(query_vec)
+        if top_k <= 0:
+            return []
+
+        if _HAS_NUMPY and np is not None and self._matrix is not None:
+            n_docs = int(self._matrix.shape[0])
+            if n_docs == 0:
+                return []
+            q = np.asarray(query_vec, dtype=np.float32)
+            q_norm = float(np.linalg.norm(q)) or 1.0
+            q = q / q_norm
+
+            if allowed_indices is not None and len(allowed_indices) < n_docs:
+                if not allowed_indices:
+                    return []
+                idx_arr = np.fromiter(allowed_indices, dtype=np.int32, count=len(allowed_indices))
+                sims = self._matrix[idx_arr] @ q
+                k = min(top_k, len(sims))
+                if len(sims) > k:
+                    top_local = np.argpartition(sims, -k)[-k:]
+                    top_local = top_local[np.argsort(sims[top_local])[::-1]]
+                else:
+                    top_local = np.argsort(sims)[::-1]
+                return [(int(idx_arr[i]), float(sims[i])) for i in top_local]
+
+            sims = self._matrix @ q
+            k = min(top_k, n_docs)
+            if n_docs > k:
+                top_idx = np.argpartition(sims, -k)[-k:]
+                top_idx = top_idx[np.argsort(sims[top_idx])[::-1]]
+            else:
+                top_idx = np.argsort(sims)[::-1]
+            return [(int(i), float(sims[i])) for i in top_idx]
+
+        if not self._vectors:
+            return []
+        q_list = self._normalize(query_vec)
         scored: list[tuple[int, float]] = []
         for idx, doc_vec in enumerate(self._vectors):
             if allowed_indices is not None and idx not in allowed_indices:
                 continue
-            # 单位向量点积等价于余弦相似度 Cosine Similarity
-            cos_sim = sum(a * b for a, b in zip(q, doc_vec))
+            cos_sim = sum(a * b for a, b in zip(q_list, doc_vec))
             scored.append((idx, cos_sim))
-
-        scored.sort(key=lambda item: item[1], reverse=True)
-        return scored[:top_k]
+        if len(scored) <= top_k:
+            scored.sort(key=lambda item: item[1], reverse=True)
+            return scored
+        return heapq.nlargest(top_k, scored, key=lambda item: item[1])
 
 
 class HybridMultimodalRetriever:
@@ -158,7 +274,9 @@ class HybridMultimodalRetriever:
         """构建 BM25 倒排与稠密向量双索引."""
         self.chunks = list(chunks)
         self.bm25.build(self.chunks)
-        embeddings = await self.llm_client.embed([c.content for c in self.chunks], tracer=tracer)
+        embeddings = await self.llm_client.embed(
+            [_chunk_searchable_text(c) for c in self.chunks], tracer=tracer
+        )
         self.vector.build(embeddings)
 
     def _filter_candidates(
