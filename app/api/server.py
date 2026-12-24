@@ -1,4 +1,4 @@
-"""DeepSight Stage 5：FastAPI + SSE 实时流式后端服务（支持智能意图路由：日常多轮对话 + 知识库深度研究）.
+"""Lumina Stage 5：FastAPI + SSE 实时流式后端服务（支持智能意图路由：日常多轮对话 + 知识库深度研究）.
 
 支持本地一键启动与云端容器化公网部署（Hugging Face Spaces / Render / Docker 通用）。
 """
@@ -40,9 +40,21 @@ UPLOAD_DIR = DATA_DIR / "uploads"
 KB_STATE_PATH = DATA_DIR / "kb_state.json"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
-ACCESS_TOKEN_ENV = "DEEPSIGHT_ACCESS_TOKEN"
-SESSION_COOKIE = "deepsight_session"
-logger = logging.getLogger("deepsight.api")
+ACCESS_TOKEN_ENV = "LUMINA_ACCESS_TOKEN"
+SESSION_COOKIE = "lumina_session"
+LEGACY_SESSION_COOKIE = "deepsight_session"
+logger = logging.getLogger("lumina.api")
+
+
+def _env(suffix: str, default: str = "") -> str:
+    """优先读取 LUMINA_* 环境变量，兼容历史 DEEPSIGHT_* 配置."""
+    val = os.getenv(f"LUMINA_{suffix}")
+    if val is not None:
+        return val
+    legacy = os.getenv(f"DEEPSIGHT_{suffix}")
+    if legacy is not None:
+        return legacy
+    return default
 # file_id -> {"filename", "kind", "path", "data_uri"(图片), "doc_id", "chunk_id"(图片)}
 UPLOAD_REGISTRY: dict[str, dict] = {}
 
@@ -72,7 +84,7 @@ class ApiKeyUpdateRequest(BaseModel):
     api_key: str = Field(default="", max_length=256)
 
 
-class DeepSightRuntime:
+class LuminaRuntime:
     """管理全局检索引擎、持久化知识库、日常对话 Agent 与深度研究状态机实例."""
 
     def __init__(self) -> None:
@@ -166,14 +178,18 @@ class DeepSightRuntime:
 
 # 确保 .env 中的访问令牌/限流配置在读取前已加载（不覆盖已有环境变量）
 LLMConfig._load_local_dotenv()
-runtime = DeepSightRuntime()
+runtime = LuminaRuntime()
 
 
 def _access_token() -> str:
-    return os.getenv(ACCESS_TOKEN_ENV, "").strip()
+    return _env("ACCESS_TOKEN").strip()
 
 
 def _session_token(token: str) -> str:
+    return hmac.new(token.encode("utf-8"), b"lumina-session-v1", hashlib.sha256).hexdigest()
+
+
+def _legacy_session_token(token: str) -> str:
     return hmac.new(token.encode("utf-8"), b"deepsight-session-v1", hashlib.sha256).hexdigest()
 
 
@@ -192,7 +208,7 @@ def _is_https(request: Request) -> bool:
 
 
 def _trust_proxy() -> bool:
-    return os.getenv("DEEPSIGHT_TRUST_PROXY", "").strip() == "1"
+    return _env("TRUST_PROXY").strip() == "1"
 
 
 def _is_loopback(request: Request) -> bool:
@@ -214,14 +230,17 @@ def _has_valid_credential(request: Request) -> bool:
     if header_token and _secure_compare(header_token, token):
         return True
     cookie = request.cookies.get(SESSION_COOKIE, "")
-    return bool(cookie) and _secure_compare(cookie, _session_token(token))
+    if cookie and _secure_compare(cookie, _session_token(token)):
+        return True
+    legacy_cookie = request.cookies.get(LEGACY_SESSION_COOKIE, "")
+    return bool(legacy_cookie) and _secure_compare(legacy_cookie, _legacy_session_token(token))
 
 
 def _allow_key_update() -> bool:
-    explicit = os.getenv("DEEPSIGHT_ALLOW_KEY_UPDATE")
-    if explicit is not None:
+    explicit = _env("ALLOW_KEY_UPDATE", "")
+    if explicit != "":
         return explicit.strip() == "1"
-    return os.getenv("DEEPSIGHT_PUBLIC_DEMO") != "1"
+    return _env("PUBLIC_DEMO") != "1"
 
 
 def _client_ip(request: Request) -> str:
@@ -250,11 +269,11 @@ def _rate_limit_response(request: Request) -> JSONResponse | None:
     if path in ("/api/auth/login", "/api/auth/logout"):
         policy = (6, 60)
     elif path in ("/api/agent/stream", "/api/research/stream"):
-        policy = (int(os.getenv("DEEPSIGHT_LLM_RATE_LIMIT", "20")), 60)
+        policy = (int(_env("LLM_RATE_LIMIT", "20")), 60)
     elif path == "/api/upload" and method in ("POST", "PUT"):
-        policy = (int(os.getenv("DEEPSIGHT_UPLOAD_RATE_LIMIT", "10")), 60)
+        policy = (int(_env("UPLOAD_RATE_LIMIT", "10")), 60)
     elif method in ("POST", "PUT", "DELETE") and path.startswith("/api/"):
-        policy = (int(os.getenv("DEEPSIGHT_WRITE_RATE_LIMIT", "40")), 60)
+        policy = (int(_env("WRITE_RATE_LIMIT", "40")), 60)
     if policy is None:
         return None
 
@@ -331,12 +350,12 @@ def _delete_upload_file(entry: dict) -> None:
         pass
 
 
-_docs_enabled = os.getenv(
-    "DEEPSIGHT_ENABLE_DOCS",
-    "0" if os.getenv("DEEPSIGHT_PUBLIC_DEMO") == "1" else "1",
+_docs_enabled = _env(
+    "ENABLE_DOCS",
+    "0" if _env("PUBLIC_DEMO") == "1" else "1",
 ).strip() == "1"
 app = FastAPI(
-    title="DeepSight Multimodal Conversational & Deep Research Agent",
+    title="Lumina Multimodal Conversational & Deep Research Agent",
     version="1.2.0",
     docs_url="/docs" if _docs_enabled else None,
     redoc_url="/redoc" if _docs_enabled else None,
@@ -392,7 +411,7 @@ async def _security_middleware(request: Request, call_next):
                 return denied
         elif not _is_loopback(request):
             denied = JSONResponse(
-                {"detail": "服务端未配置 DEEPSIGHT_ACCESS_TOKEN，已拒绝远程请求"},
+                {"detail": "服务端未配置 LUMINA_ACCESS_TOKEN，已拒绝远程请求"},
                 status_code=403,
             )
             _apply_security_headers(denied, path, https)
@@ -410,7 +429,7 @@ async def _security_middleware(request: Request, call_next):
 async def _on_startup() -> None:
     token = _access_token()
     if token and len(token) < 16:
-        logger.warning("DEEPSIGHT_ACCESS_TOKEN 过短，建议使用至少 32 位随机字符串")
+        logger.warning("LUMINA_ACCESS_TOKEN 过短，建议使用至少 32 位随机字符串")
     await runtime.ensure_ready()
 
 
@@ -433,7 +452,7 @@ async def auth_config() -> dict:
 async def auth_login(req: AuthLoginRequest, request: Request) -> Response:
     token = _access_token()
     if not token:
-        raise HTTPException(status_code=400, detail="服务端未配置 DEEPSIGHT_ACCESS_TOKEN")
+        raise HTTPException(status_code=400, detail="服务端未配置 LUMINA_ACCESS_TOKEN")
     if not _secure_compare(req.token.strip(), token):
         await asyncio.sleep(0.35)
         raise HTTPException(status_code=401, detail="访问令牌错误")
@@ -454,6 +473,7 @@ async def auth_login(req: AuthLoginRequest, request: Request) -> Response:
 async def auth_logout() -> Response:
     response = JSONResponse({"ok": True})
     response.delete_cookie(SESSION_COOKIE, path="/")
+    response.delete_cookie(LEGACY_SESSION_COOKIE, path="/")
     return response
 
 
@@ -468,7 +488,7 @@ async def get_status() -> dict:
         "model": cfg.model,
         "embedding_model": cfg.embedding_model,
         "is_live_llm": cfg.provider != "mock",
-        "public_demo_locked": os.getenv("DEEPSIGHT_PUBLIC_DEMO") == "1",
+        "public_demo_locked": _env("PUBLIC_DEMO") == "1",
         "allow_key_update": _allow_key_update(),
         "auth_required": bool(_access_token()),
         "total_chunks": len(runtime.retriever.chunks),
@@ -573,7 +593,7 @@ async def upload_file(
         text = extract_text(data, filename).strip()
     except Exception as exc:
         logger.exception("file parse failed filename=%s", filename)
-        detail = f"文件解析失败: {exc}" if os.getenv("DEEPSIGHT_DEBUG") == "1" else "文件解析失败，请检查文件格式后重试"
+        detail = f"文件解析失败: {exc}" if _env("DEBUG") == "1" else "文件解析失败，请检查文件格式后重试"
         raise HTTPException(status_code=400, detail=detail) from exc
     if len(text) < 5:
         raise HTTPException(status_code=400, detail="未能从文件中抽取到有效文字（扫描版 PDF 请转为图片上传）")
@@ -648,7 +668,7 @@ async def update_uploaded_file(
             text = extract_text(data, filename).strip()
         except Exception as exc:
             logger.exception("file parse failed filename=%s", filename)
-            detail = f"文件解析失败: {exc}" if os.getenv("DEEPSIGHT_DEBUG") == "1" else "文件解析失败，请检查文件格式后重试"
+            detail = f"文件解析失败: {exc}" if _env("DEBUG") == "1" else "文件解析失败，请检查文件格式后重试"
             raise HTTPException(status_code=400, detail=detail) from exc
         if len(text) < 5:
             raise HTTPException(status_code=400, detail="未能从文件中抽取到有效文字（扫描版 PDF 请转为图片上传）")
@@ -926,7 +946,7 @@ def _write_api_key_to_env(key: str | None) -> None:
 @app.post("/api/config/apikey")
 async def update_api_key(req: ApiKeyUpdateRequest) -> dict:
     if not _allow_key_update():
-        raise HTTPException(status_code=403, detail="服务端已锁定密钥修改（DEEPSIGHT_ALLOW_KEY_UPDATE=0）")
+        raise HTTPException(status_code=403, detail="服务端已锁定密钥修改（LUMINA_ALLOW_KEY_UPDATE=0）")
 
     cleaned = req.api_key.strip()
     if any(ch in cleaned for ch in "\r\n"):
@@ -1074,7 +1094,7 @@ async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
             request_id = uuid.uuid4().hex[:8]
             logger.exception("stream failed request_id=%s", request_id)
             message = "服务处理失败，请稍后重试"
-            if os.getenv("DEEPSIGHT_DEBUG") == "1":
+            if _env("DEBUG") == "1":
                 message = f"{type(exc).__name__}: {exc}"
             err_payload = {"type": "error", "message": message, "request_id": request_id}
             yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"

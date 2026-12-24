@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-title DeepSight Agent Quick Launcher
+title Lumina Agent Quick Launcher
 cd /d "%~dp0"
 set PYTHONUTF8=1
 set PYTHONIOENCODING=utf-8

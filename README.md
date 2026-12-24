@@ -1,14 +1,14 @@
-# DeepSight — 多模态深度研究与混合 RAG 状态机 Agent
+# Lumina — 多模态深度研究与混合 RAG 状态机 Agent
 
 > 从零手写有向图状态机（StateGraph）+ Okapi BM25 / 稠密向量双路 RRF 混合检索 + 强制引用核验的多模态全栈 Agent 项目。
 
-DeepSight 是一个轻量、透明的多模态 RAG 与智能体平台：核心检索、状态机编排与引用核验均从零实现，不依赖 LangChain、LlamaIndex 等重型框架，结构清晰，便于阅读、调试与二次开发。当前设计边界与已知局限见第 9 节。
+Lumina 是一个轻量、透明的多模态 RAG 与智能体平台：核心检索、状态机编排与引用核验均从零实现，不依赖 LangChain、LlamaIndex 等重型框架，结构清晰，便于阅读、调试与二次开发。当前设计边界与已知局限见第 9 节。
 
 ---
 
 ## 1. 项目定位
 
-DeepSight 解决两类问题：
+Lumina 解决两类问题：
 
 | 场景 | 处理方式 | 输出 |
 | --- | --- | --- |
@@ -29,7 +29,7 @@ pip install -r requirements.txt
 
 ### 2.2 启动
 
-Windows 可直接双击 `一键启动网页版_DeepSight.bat`，或命令行运行：
+Windows 可直接双击 `一键启动网页版_Lumina.bat`，或命令行运行：
 
 ```bash
 python launch_web.py
@@ -37,7 +37,7 @@ python launch_web.py
 
 浏览器打开 `http://127.0.0.1:8000`。
 
-右上角「历史」打开会话抽屉：支持新建、切换、删除历史会话。会话自动保存在本机浏览器（键 `deepsight-sessions`，最多保留 30 个），刷新后恢复上次会话；数据不跨设备同步。
+右上角「历史」打开会话抽屉：支持新建、切换、删除历史会话。会话自动保存在本机浏览器（键 `lumina-sessions`，最多保留 30 个），刷新后恢复上次会话；数据不跨设备同步。
 
 ### 2.3 运行模式
 
@@ -314,23 +314,23 @@ SSE 事件类型：`route_decision`、`node_start`、`node_end`、`graph_done`�
 | `LLM_BASE_URL` | 覆盖默认 Base URL |
 | `LLM_MODEL` | 覆盖默认对话模型 |
 | `VISION_MODEL` | 视觉模型，默认 `qwen3-vl-plus` |
-| `DEEPSIGHT_ACCESS_TOKEN` | 访问令牌；公网部署必须设置强随机值 |
-| `DEEPSIGHT_ALLOW_KEY_UPDATE` | 是否允许网页改 Key；公网设为 `0` |
-| `DEEPSIGHT_ENABLE_DOCS` | 是否开放 `/docs`；公网默认 `0` |
-| `DEEPSIGHT_TRUST_PROXY` | 反向代理后设为 `1`，按真实客户端 IP 限流 |
-| `DEEPSIGHT_LLM_RATE_LIMIT` | 模型请求上限，默认 20 次/分钟/IP |
-| `DEEPSIGHT_UPLOAD_RATE_LIMIT` | 上传上限，默认 10 次/分钟/IP |
-| `DEEPSIGHT_WRITE_RATE_LIMIT` | 其他写请求上限，默认 40 次/分钟/IP |
+| `LUMINA_ACCESS_TOKEN` | 访问令牌；公网部署必须设置强随机值 |
+| `LUMINA_ALLOW_KEY_UPDATE` | 是否允许网页改 Key；公网设为 `0` |
+| `LUMINA_ENABLE_DOCS` | 是否开放 `/docs`；公网默认 `0` |
+| `LUMINA_TRUST_PROXY` | 反向代理后设为 `1`，按真实客户端 IP 限流 |
+| `LUMINA_LLM_RATE_LIMIT` | 模型请求上限，默认 20 次/分钟/IP |
+| `LUMINA_UPLOAD_RATE_LIMIT` | 上传上限，默认 10 次/分钟/IP |
+| `LUMINA_WRITE_RATE_LIMIT` | 其他写请求上限，默认 40 次/分钟/IP |
 
 复制 `.env.example` 为 `.env` 后填写。Key 只保存在本地，不要提交到 Git。
 
 ### 8.1 访问安全
 
-- 未配置 `DEEPSIGHT_ACCESS_TOKEN` 时，仅 `127.0.0.1` 可直接访问；带代理头的请求一律视为远程并拒绝。
+- 未配置 `LUMINA_ACCESS_TOKEN` 时，仅 `127.0.0.1` 可直接访问；带代理头的请求一律视为远程并拒绝。
 - 配置令牌后，`/api/*`、`/uploads/*` 与 API 文档均需登录；支持登录页 Cookie、`Authorization: Bearer <token>`、`X-Access-Token` 三种方式。
 - 登录 Cookie 为 HMAC 派生值，`HttpOnly + SameSite=Lax`，HTTPS 下自动加 `Secure`，有效期 7 天。
 - 公网默认锁定网页改 Key 与 API 文档；上传限制 15MB，并已加 CSP、HSTS、`nosniff`、`no-store` 等响应头。
-- 登录 6 次/分钟/IP，模型、上传、其他写请求分别限流；`X-Forwarded-For` 仅在 `DEEPSIGHT_TRUST_PROXY=1` 时采信。
+- 登录 6 次/分钟/IP，模型、上传、其他写请求分别限流；`X-Forwarded-For` 仅在 `LUMINA_TRUST_PROXY=1` 时采信。
 
 生成令牌：
 

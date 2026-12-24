@@ -1,7 +1,7 @@
 const NODES = ["planner", "executor", "critic", "reporter"];
 
 let currentAgentMode = "auto";
-let currentReportStyle = localStorage.getItem("deepsight-report-style") || "concise";
+let currentReportStyle = localStorage.getItem("lumina-report-style") || localStorage.getItem("deepsight-report-style") || "concise";
 let chatHistory = []; // [{ role: "user"|"assistant", content: "..." }]
 let currentSessionId = null;
 
@@ -14,7 +14,7 @@ async function apiFetch(url, options = {}) {
   if (res.status === 403 && !String(url).includes("/api/config/apikey")) {
     const data = await res.clone().json().catch(() => null);
     const detail = data && data.detail ? String(data.detail) : "";
-    if (detail.includes("DEEPSIGHT_ACCESS_TOKEN")) {
+    if (detail.includes("ACCESS_TOKEN")) {
       showAuthGate(detail);
       throw new Error(detail);
     }
@@ -39,13 +39,13 @@ const elTraceList = document.getElementById("traceList");
 const elTraceSummaryTag = document.getElementById("traceSummaryTag");
 
 // ---------------- 历史会话管理（localStorage） ----------------
-const SESSION_LIST_KEY = "deepsight-sessions";
-const ACTIVE_SESSION_KEY = "deepsight-active-session";
+const SESSION_LIST_KEY = "lumina-sessions";
+const ACTIVE_SESSION_KEY = "lumina-active-session";
 const MAX_SESSIONS = 30;
 
 function readSessions() {
   try {
-    const raw = JSON.parse(localStorage.getItem(SESSION_LIST_KEY) || "[]");
+    const raw = JSON.parse(localStorage.getItem(SESSION_LIST_KEY) || localStorage.getItem("deepsight-sessions") || "[]");
     if (!Array.isArray(raw)) return [];
     return raw.filter((s) => s && s.id && Array.isArray(s.messages));
   } catch (err) {
@@ -116,7 +116,7 @@ function appendAssistantBubble(text) {
   const row = document.createElement("div");
   row.className = "msg-row assistant";
   row.innerHTML = `
-    <div class="msg-meta">DeepSight Agent</div>
+    <div class="msg-meta">Lumina Agent</div>
     <div class="msg-bubble md-content">${renderMarkdown(text)}</div>
   `;
   elChatStream.appendChild(row);
@@ -574,7 +574,7 @@ function createAssistantPlaceholder() {
   row.className = "msg-row assistant";
   const meta = document.createElement("div");
   meta.className = "msg-meta";
-  meta.innerHTML = `<span>DeepSight Agent</span><span class="muted-text">正在思考与路由...</span>`;
+  meta.innerHTML = `<span>Lumina Agent</span><span class="muted-text">正在思考与路由...</span>`;
   const bubble = document.createElement("div");
   bubble.className = "msg-bubble md-content";
   bubble.innerHTML = `<span class="muted-text">处理中...</span>`;
@@ -761,7 +761,7 @@ document.querySelectorAll("#reportStylePills .mode-pill").forEach((btn) => {
     btn.classList.add("active");
     btn.setAttribute("aria-pressed", "true");
     currentReportStyle = btn.getAttribute("data-style") || "concise";
-    localStorage.setItem("deepsight-report-style", currentReportStyle);
+    localStorage.setItem("lumina-report-style", currentReportStyle);
   });
 });
 

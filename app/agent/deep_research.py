@@ -1,4 +1,4 @@
-"""DeepSight 核心大脑：Planner -> Executor -> Critic -> Reporter 四节点深度研究闭环.
+"""Lumina 核心大脑：Planner -> Executor -> Critic -> Reporter 四节点深度研究闭环.
 
 核心节点设计：
 1. Planner（子问题拆解）：将复杂复合问题拆解为 2~3 个正交检索子问题，覆盖精确术语与跨模态架构图需求；
@@ -308,7 +308,7 @@ class DeepResearchAgent:
                 {
                     "role": "system",
                     "content": (
-                        "你是 DeepSight 多模态深度研究报告撰写器 Reporter。\n"
+                        "你是 Lumina 多模态深度研究报告撰写器 Reporter。\n"
                         f"{active_style_rule}\n"
                         "通用规范：\n"
                         "1. 严格基于下方提供的【检索文档证据】与【检索多模态图像资产】作答；\n"

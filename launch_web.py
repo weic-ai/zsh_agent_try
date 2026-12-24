@@ -1,4 +1,4 @@
-"""一键启动 DeepSight Web 可视化工作台并自动打开默认浏览器."""
+"""一键启动 Lumina Web 可视化工作台并自动打开默认浏览器."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ def main() -> None:
     url = f"http://{host}:{port}"
 
     print("=" * 68)
-    print("  DeepSight Studio 可视化网页工作台正在启动...")
+    print("  Lumina Studio 可视化网页工作台正在启动...")
     print(f"  本地访问网址 : {url}")
     print("  关闭本窗口或按 Ctrl+C 即可停止网页服务。")
     print("=" * 68)

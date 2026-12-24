@@ -1,4 +1,4 @@
-"""DeepSight 快捷交互启动台 (Windows 双击 / PyCharm 直接运行通用).
+"""Lumina 快捷交互启动台 (Windows 双击 / PyCharm 直接运行通用).
 
 提供可视化菜单：
   [1] 运行 Stage 1 演示（工具反射 Schema + 参数越界自愈 + 并发调用 + Tracing）
@@ -41,7 +41,7 @@ def print_banner(cfg: LLMConfig) -> None:
         else "本地免费离线仿真 (Mock 模式，无需 API Key)"
     )
     print("\n" + "=" * 68)
-    print("   DeepSight 多模态深度研究 Agent — 本地快捷启动台 (Stage 1 ~ 5)")
+    print("   Lumina 多模态深度研究 Agent — 本地快捷启动台 (Stage 1 ~ 5)")
     print("=" * 68)
     print(f"  项目目录 : {ROOT_DIR}")
     print(f"  当前引擎 : {mode_str}")
@@ -100,7 +100,7 @@ async def interactive_playground() -> None:
                 {
                     "role": "system",
                     "content": (
-                        "你是 DeepSight 多模态深度研究 Agent。请优先调用工具检索知识库与图片资产，"
+                        "你是 Lumina 多模态深度研究 Agent。请优先调用工具检索知识库与图片资产，"
                         "严格依据检索证据作答，并在关键结论后标注 [DOC-xxx#Cxx] 或 [IMG-xxxx] 引用编号。"
                     ),
                 },
@@ -188,7 +188,7 @@ async def main_loop() -> None:
         elif choice == "5":
             configure_api_key()
         elif choice in {"0", "q", "quit", "exit"}:
-            print("\n再见！随时双击 一键启动网页版_DeepSight.bat 或 一键启动_DeepSight.bat 回来。")
+            print("\n再见！随时双击 一键启动网页版_Lumina.bat 或 一键启动_Lumina.bat 回来。")
             break
         else:
             print("\n[提示] 请输入 0 ~ 5 之间的数字编号。")

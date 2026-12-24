@@ -39,7 +39,7 @@ async def main() -> None:
     messages: list[dict] = [
         {
             "role": "system",
-            "content": "你是 DeepSight 深度研究助手。请优先调用工具获取证据，并在回答中标注 [DOC-xxx] 或 [IMG-xxx] 来源编号。",
+            "content": "你是 Lumina 深度研究助手。请优先调用工具获取证据，并在回答中标注 [DOC-xxx] 或 [IMG-xxx] 来源编号。",
         },
         {
             "role": "user",
