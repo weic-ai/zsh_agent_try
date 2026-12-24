@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Lumina Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261224c" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261224d" />
 </head>
 <body>
   <header class="topbar">
@@ -24,10 +24,13 @@
 
   <main class="workspace" id="workspace">
     <section class="main-col">
-      <div class="card graph-card">
+      <div class="card graph-card hidden" id="graphCard">
         <div class="card-header">
           <span class="card-title">状态机</span>
-          <span id="graphStatusText" class="route-banner">自动路由就绪</span>
+          <div class="header-right">
+            <span id="graphStatusText" class="route-banner">自动路由就绪</span>
+            <button id="btnCloseGraph" class="close-btn" type="button" title="收起状态机" aria-label="收起状态机">✕</button>
+          </div>
         </div>
         <div class="dag-row">
           <div class="dag-node" id="node-planner">
@@ -222,6 +225,6 @@
     <div class="session-hint">会话保存在本机浏览器，不会跨设备同步。</div>
   </aside>
 
-  <script src="/static/app.js?v=20261224c"></script>
+  <script src="/static/app.js?v=20261224d"></script>
 </body>
 </html>

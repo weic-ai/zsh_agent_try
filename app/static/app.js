@@ -27,8 +27,13 @@ const elKbBadge = document.getElementById("kbBadge");
 const elQueryInput = document.getElementById("queryInput");
 const elRetrievalMode = document.getElementById("retrievalMode");
 const elBtnRun = document.getElementById("btnRun");
+const elGraphCard = document.getElementById("graphCard");
 const elGraphStatusText = document.getElementById("graphStatusText");
 const elSubQueryBox = document.getElementById("subQueryBox");
+
+function setGraphVisible(visible) {
+  if (elGraphCard) elGraphCard.classList.toggle("hidden", !visible);
+}
 const elChatStream = document.getElementById("chatStream");
 const elMemoryTag = document.getElementById("memoryTag");
 const elWorkspace = document.getElementById("workspace");
@@ -369,6 +374,7 @@ async function refreshStatus() {
 }
 
 function resetDagUI() {
+  setGraphVisible(false);
   for (const n of NODES) {
     const card = document.getElementById(`node-${n}`);
     card.classList.remove("running", "done");
@@ -680,13 +686,16 @@ function handleStreamEvent(ev, userQuery, ui) {
   if (ev.type === "route_decision") {
     elGraphStatusText.textContent = ev.reason;
     if (ev.route === "chat") {
+      setGraphVisible(false);
       ui.meta.innerHTML = `<span class="route-tag chat">💬 日常对话 Agent</span><span class="muted-text">${escapeHtml(ev.reason)}</span>`;
       ui.bubble.innerHTML = `<span class="muted-text">正在结合上下文与日常工具生成回复...</span>`;
     } else {
+      setGraphVisible(true);
       ui.meta.innerHTML = `<span class="route-tag research">🔬 StateGraph 深度研究</span><span class="muted-text">${escapeHtml(ev.reason)}</span>`;
       ui.bubble.innerHTML = `<span class="muted-text">正在启动四节点有向图状态机检索知识库...</span>`;
     }
   } else if (ev.type === "chat_reply") {
+    setGraphVisible(false);
     const toolsHtml = (ev.used_tools || [])
       .map((t) => `<span class="tool-call-badge">🛠 已调用工具: ${escapeHtml(t.name)}</span>`)
       .join("");
@@ -700,6 +709,7 @@ function handleStreamEvent(ev, userQuery, ui) {
     updateMemoryCounter();
     persistCurrentSession();
   } else if (ev.type === "node_start") {
+    setGraphVisible(true);
     const nodeEl = document.getElementById(`node-${ev.node}`);
     if (nodeEl) {
       nodeEl.classList.remove("done");
@@ -800,7 +810,11 @@ document.getElementById("sessionList").addEventListener("click", (e) => {
   if (item) loadSession(item.getAttribute("data-session-id"));
 });
 
-// 证据面板展开 / 收起
+// 状态机与证据面板展开 / 收起
+const elBtnCloseGraph = document.getElementById("btnCloseGraph");
+if (elBtnCloseGraph) {
+  elBtnCloseGraph.addEventListener("click", () => setGraphVisible(false));
+}
 if (elBtnToggleEvidence) {
   elBtnToggleEvidence.addEventListener("click", () => setEvidenceOpen(!evidenceOpen));
 }
