@@ -855,6 +855,75 @@ async def list_uploads() -> dict:
     }
 
 
+@app.get("/api/documents/{doc_id}")
+async def get_document_detail(doc_id: str) -> dict:
+    """获取知识库中任意文档或图像的详情、原文件链接及全部分块正文，供前端打开预览."""
+    await runtime.ensure_ready()
+
+    matched_entry: dict | None = None
+    matched_file_id: str | None = None
+    for fid, entry in UPLOAD_REGISTRY.items():
+        if doc_id in (entry.get("doc_id"), entry.get("chunk_id"), fid):
+            matched_entry = entry
+            matched_file_id = fid
+            break
+
+    target_doc_id = (matched_entry.get("doc_id") if matched_entry else None) or doc_id
+    target_chunk_id = matched_entry.get("chunk_id") if matched_entry else None
+
+    chunks = [
+        c
+        for c in runtime.retriever.chunks
+        if c.doc_id == target_doc_id or c.chunk_id == doc_id or (target_chunk_id and c.chunk_id == target_chunk_id)
+    ]
+
+    if not chunks and not matched_entry:
+        raise HTTPException(status_code=404, detail="文档不存在或已被删除")
+
+    first = chunks[0] if chunks else None
+    meta = (first.metadata or {}) if first else {}
+    seed_ids = {c.doc_id for c in build_seed_chunks(runtime.chunker)}
+
+    if matched_entry is not None:
+        item_type = "file"
+        title = matched_entry.get("filename") or (first.title if first else doc_id)
+        kind = matched_entry.get("kind") or (first.modality if first else "document")
+        url = matched_entry.get("path", "")
+        category = matched_entry.get("category") or meta.get("category", "upload")
+    elif first is not None and first.doc_id in seed_ids:
+        item_type = "seed"
+        title = first.title
+        kind = first.modality
+        url = meta.get("path", "")
+        category = meta.get("category", "seed")
+    else:
+        item_type = "text"
+        title = first.title if first else doc_id
+        kind = first.modality if first else "text"
+        url = meta.get("path", "")
+        category = meta.get("category", "custom")
+
+    return {
+        "doc_id": target_doc_id,
+        "file_id": matched_file_id,
+        "title": title,
+        "kind": kind,
+        "type": item_type,
+        "category": category,
+        "url": url,
+        "chunk_count": len(chunks),
+        "chunks": [
+            {
+                "chunk_id": c.chunk_id,
+                "modality": c.modality,
+                "section": (c.metadata or {}).get("section", c.title),
+                "content": c.content,
+            }
+            for c in chunks
+        ],
+    }
+
+
 @app.delete("/api/documents/{doc_id}")
 async def delete_custom_document(doc_id: str) -> dict:
     """删除任意知识库文档（支持上传文件、文本导入与内置示例文档）."""

@@ -1575,6 +1575,111 @@ input:focus,
   align-items: center;
   gap: var(--space-3);
   padding: 10px 14px;
+  cursor: pointer;
+  transition: background var(--dur-fast) ease;
+}
+
+.upload-item:hover {
+  background: var(--fill-2);
+}
+
+.upload-actions {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.upload-view-btn {
+  border: none;
+  background: var(--accent-tint);
+  color: var(--accent-text);
+  border-radius: 7px;
+  padding: 4px 10px;
+  font-size: var(--text-caption-1);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.upload-view-btn:hover {
+  background: var(--accent-fill);
+  color: #ffffff;
+}
+
+/* ================= Document Preview Modal ================= */
+#docPreviewModal {
+  z-index: 65;
+}
+
+.doc-preview-modal {
+  max-width: 720px;
+}
+
+.preview-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.preview-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.preview-doc-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 60dvh;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.preview-image-box {
+  background: var(--bg-2);
+  border: 0.5px solid var(--separator);
+  border-radius: var(--radius-md);
+  padding: 12px;
+  display: flex;
+  justify-content: center;
+}
+
+.preview-image-box img {
+  max-width: 100%;
+  max-height: 360px;
+  border-radius: var(--radius-sm);
+  object-fit: contain;
+  display: block;
+}
+
+.preview-chunk-card {
+  background: var(--bg-2);
+  border: 0.5px solid var(--separator);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+}
+
+.preview-chunk-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  flex-wrap: wrap;
+}
+
+.preview-chunk-content {
+  font-size: var(--text-footnote);
+  line-height: 1.65;
+  color: var(--label);
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .upload-item + .upload-item::before {

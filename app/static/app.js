@@ -978,21 +978,98 @@ async function loadUploadList() {
     box.innerHTML = items.map((it) => {
       const icon = it.kind === "image" ? "🖼" : "📄";
       const source = it.type === "file" ? "文件上传" : (it.type === "seed" ? "内置示例" : "文本导入");
+      const lookupId = it.doc_id || it.file_id || "";
       return `
-        <div class="upload-item">
+        <div class="upload-item" data-view-id="${escapeHtml(lookupId)}" role="button" tabindex="0" title="点击查看内容">
           <span class="upload-icon">${icon}</span>
           <div class="upload-item-main">
             <div class="upload-item-name" title="${escapeHtml(it.filename || "")}">[${escapeHtml(it.doc_id || "")}] ${escapeHtml(it.filename || "未命名")}</div>
             <div class="upload-item-meta">${source} · ${Number(it.chunks) || 0} 块</div>
           </div>
-          <button class="upload-del" type="button" title="删除该文档"
-            data-del-type="${it.type}" data-file-id="${escapeHtml(it.file_id || "")}"
-            data-doc-id="${escapeHtml(it.doc_id || "")}">🗑</button>
+          <div class="upload-actions">
+            <button class="upload-view-btn" type="button" data-view-id="${escapeHtml(lookupId)}" title="查看内容">查看</button>
+            <button class="upload-del" type="button" title="删除该文档"
+              data-del-type="${it.type}" data-file-id="${escapeHtml(it.file_id || "")}"
+              data-doc-id="${escapeHtml(it.doc_id || "")}">🗑</button>
+          </div>
         </div>`;
     }).join("");
   } catch (err) {
     countEl.textContent = "0";
     box.innerHTML = `<div class="empty-small">加载失败：${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function openDocumentPreview(lookupId) {
+  if (!lookupId) return;
+  const modal = document.getElementById("docPreviewModal");
+  const titleEl = document.getElementById("previewDocTitle");
+  const idEl = document.getElementById("previewDocId");
+  const metaEl = document.getElementById("previewDocMeta");
+  const linkEl = document.getElementById("previewOriginLink");
+  const bodyEl = document.getElementById("previewDocBody");
+  if (!modal) return;
+
+  modal.classList.remove("hidden");
+  titleEl.textContent = "加载中…";
+  idEl.textContent = lookupId;
+  metaEl.textContent = "正在读取知识库内容…";
+  linkEl.classList.add("hidden");
+  bodyEl.innerHTML = `<div class="empty-small">加载中…</div>`;
+
+  try {
+    const res = await apiFetch(`/api/documents/${encodeURIComponent(lookupId)}`);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "读取失败");
+
+    const sourceLabel = data.type === "file" ? "文件上传" : (data.type === "seed" ? "内置示例" : "文本导入");
+    titleEl.textContent = data.title || data.doc_id || "文档预览";
+    idEl.textContent = data.doc_id || lookupId;
+    metaEl.textContent = `${sourceLabel} · 分类: ${data.category || "default"} · 共 ${data.chunk_count || 0} 个知识块`;
+
+    if (data.url) {
+      linkEl.href = data.url;
+      linkEl.classList.remove("hidden");
+    } else {
+      linkEl.classList.add("hidden");
+    }
+
+    const parts = [];
+    if (data.kind === "image" && data.url) {
+      parts.push(`
+        <div class="preview-image-box">
+          <a href="${escapeHtml(data.url)}" target="_blank" rel="noopener noreferrer" title="点击在新标签页查看原图">
+            <img src="${escapeHtml(data.url)}" alt="${escapeHtml(data.title || "")}" />
+          </a>
+        </div>
+      `);
+    }
+
+    const chunks = data.chunks || [];
+    if (chunks.length) {
+      parts.push(
+        chunks
+          .map(
+            (c) => `
+          <div class="preview-chunk-card">
+            <div class="preview-chunk-head">
+              <span class="ev-id">[${escapeHtml(c.chunk_id)}]</span>
+              <span class="muted-text">${escapeHtml(c.section || "")}</span>
+            </div>
+            <div class="preview-chunk-content">${escapeHtml(c.content || "")}</div>
+          </div>`
+          )
+          .join("")
+      );
+    } else if (!parts.length) {
+      parts.push(`<div class="empty-small">该条目暂无已入库文本分块。</div>`);
+    }
+
+    bodyEl.innerHTML = parts.join("");
+  } catch (err) {
+    titleEl.textContent = "无法打开文档";
+    metaEl.textContent = "";
+    bodyEl.innerHTML = `<div class="empty-small">加载失败：${escapeHtml(err.message)}</div>`;
   }
 }
 
@@ -1037,27 +1114,63 @@ document.getElementById("btnRestoreSeeds").addEventListener("click", async () =>
   }
 });
 
-document.getElementById("uploadList").addEventListener("click", async (e) => {
+const elUploadListBox = document.getElementById("uploadList");
+elUploadListBox.addEventListener("click", async (e) => {
   const btn = e.target.closest("[data-del-type]");
-  if (!btn) return;
-  const name = btn.closest(".upload-item")?.querySelector(".upload-item-name")?.textContent || "该文档";
-  if (!confirm(`删除文档「${name}」？其知识库切块将立即移除，并自动开启新会话避免旧聊天记忆残留。`)) return;
-  const type = btn.getAttribute("data-del-type");
-  const target = type === "file"
-    ? `/api/upload/${encodeURIComponent(btn.getAttribute("data-file-id"))}`
-    : `/api/documents/${encodeURIComponent(btn.getAttribute("data-doc-id"))}`;
-  btn.disabled = true;
-  try {
-    const res = await apiFetch(target, { method: "DELETE" });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "删除失败");
-    startNewSession();
-    await loadUploadList();
-    await refreshStatus();
-  } catch (err) {
-    alert(err.message);
-  } finally {
-    btn.disabled = false;
+  if (btn) {
+    e.stopPropagation();
+    const name = btn.closest(".upload-item")?.querySelector(".upload-item-name")?.textContent || "该文档";
+    if (!confirm(`删除文档「${name}」？其知识库切块将立即移除，并自动开启新会话避免旧聊天记忆残留。`)) return;
+    const type = btn.getAttribute("data-del-type");
+    const target = type === "file"
+      ? `/api/upload/${encodeURIComponent(btn.getAttribute("data-file-id"))}`
+      : `/api/documents/${encodeURIComponent(btn.getAttribute("data-doc-id"))}`;
+    btn.disabled = true;
+    try {
+      const res = await apiFetch(target, { method: "DELETE" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "删除失败");
+      startNewSession();
+      await loadUploadList();
+      await refreshStatus();
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      btn.disabled = false;
+    }
+    return;
+  }
+
+  const viewTarget = e.target.closest("[data-view-id]");
+  if (viewTarget) {
+    openDocumentPreview(viewTarget.getAttribute("data-view-id"));
+  }
+});
+
+elUploadListBox.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" || e.key === " ") {
+    const item = e.target.closest(".upload-item[data-view-id]");
+    if (item && !e.target.closest("[data-del-type]")) {
+      e.preventDefault();
+      openDocumentPreview(item.getAttribute("data-view-id"));
+    }
+  }
+});
+
+// 点击预览弹窗遮罩或按 Esc 关闭预览弹窗
+const elDocPreviewModal = document.getElementById("docPreviewModal");
+if (elDocPreviewModal) {
+  elDocPreviewModal.addEventListener("click", (e) => {
+    if (e.target === elDocPreviewModal) {
+      elDocPreviewModal.classList.add("hidden");
+    }
+  });
+}
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    if (elDocPreviewModal && !elDocPreviewModal.classList.contains("hidden")) {
+      elDocPreviewModal.classList.add("hidden");
+    }
   }
 });
 
