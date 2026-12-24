@@ -1,37 +1,33 @@
 /*
- * Lumina Studio — Apple HIG-inspired Web Layout & Token System
- * Reference: dickwu/apple-design-skill (tokens.md, web-build.md, liquid-glass.md)
- *
- * Layer discipline:
- *   - Functional layer (Liquid Glass): .topbar, .session-drawer
- *   - Content layer (Opaque surfaces): .card, chat stream, evidence lists, modals
+ * Lumina Studio — Luminous Centered Chat & Research Workspace
+ * Light Apple HIG-inspired tokens with two-mode switching:
+ *   - mode-chat:     Serene centered hero + floating pill composer (no StateGraph / Evidence)
+ *   - mode-research: Split workspace with StateGraph + Image/Text Evidence + retrieval controls
  */
 
-/* ================= Semantic Tokens: Light ================= */
 :root {
   color-scheme: light;
 
   /* Semantic surfaces */
   --bg: #ffffff;
-  --bg-2: #f2f2f7;
-  --bg-grouped: #f2f2f7;
+  --bg-2: #f4f6fa;
+  --bg-grouped: #f6f8fc;
   --bg-cell: #ffffff;
-  --bg-elevated: #f2f2f7;
+  --bg-elevated: #f4f6fa;
 
   /* Semantic labels & separators (WCAG >= 4.5:1 verified) */
-  --label: #000000;
+  --label: #1d1d1f;
   --label-2: rgba(60, 60, 67, 0.73);
-  --label-3: rgba(60, 60, 67, 0.3);
-  --label-4: rgba(60, 60, 67, 0.18);
-  --placeholder: rgba(60, 60, 67, 0.76);
-  --separator: rgba(60, 60, 67, 0.22);
-  --separator-strong: rgba(60, 60, 67, 0.32);
+  --label-3: rgba(60, 60, 67, 0.32);
+  --label-4: rgba(60, 60, 67, 0.16);
+  --placeholder: rgba(60, 60, 67, 0.62);
+  --separator: rgba(60, 60, 67, 0.14);
 
   /* Fills & controls */
-  --fill: rgba(120, 120, 128, 0.2);
-  --fill-2: rgba(120, 120, 128, 0.12);
-  --fill-hover: rgba(120, 120, 128, 0.18);
-  --segment-track: rgba(118, 118, 128, 0.12);
+  --fill: rgba(120, 120, 128, 0.18);
+  --fill-2: rgba(120, 120, 128, 0.1);
+  --fill-hover: rgba(120, 120, 128, 0.16);
+  --segment-track: rgba(118, 118, 128, 0.11);
   --segment-selected: #ffffff;
 
   /* System colors */
@@ -49,25 +45,18 @@
   --orange: #ff9500;
   --orange-text: #9e4f00;
   --orange-tint: rgba(255, 149, 0, 0.14);
-  --gray: #8e8e93;
 
-  /* Liquid Glass (functional layer only) */
-  --glass-bg: rgba(255, 255, 255, 0.72);
-  --glass-border: rgba(60, 60, 67, 0.14);
-  --glass-highlight: rgba(255, 255, 255, 0.8);
+  /* Liquid Glass (functional layer only: topbar & session drawer) */
+  --glass-bg: rgba(255, 255, 255, 0.65);
+  --glass-border: rgba(60, 60, 67, 0.08);
+  --glass-highlight: rgba(255, 255, 255, 0.85);
 
-  /* Legacy aliases */
-  --panel: var(--bg-cell);
-  --border: var(--separator);
-  --border-hi: var(--accent);
-  --text: var(--label);
-  --muted: var(--label-2);
-
-  /* Concentric radii & spacing scale */
+  /* Radii & spacing */
   --radius-xs: 7px;
   --radius-sm: 10px;
   --radius-md: 14px;
   --radius-lg: 22px;
+  --radius-composer: 26px;
   --radius-pill: 999px;
 
   --space-1: 4px;
@@ -78,7 +67,7 @@
   --space-6: 24px;
   --space-8: 32px;
 
-  /* Typography (system stack + rem scale) */
+  /* Typography */
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, Monaco, monospace;
 
@@ -111,32 +100,36 @@ html {
 }
 
 body {
-  background: var(--bg-grouped);
+  background:
+    radial-gradient(ellipse 68% 58% at 50% 48%, rgba(214, 233, 255, 0.68) 0%, rgba(235, 245, 255, 0.42) 44%, #ffffff 80%),
+    #ffffff;
+  background-attachment: fixed;
   color: var(--label);
   font-family: var(--font);
   font-size: var(--text-body);
   line-height: 1.55;
   min-height: 100vh;
   min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
 
-/* Keyboard focus ring (accessibility.md) */
 :focus-visible {
   outline: 3px solid var(--accent);
   outline-offset: 2px;
 }
 
 :where(:focus-visible) {
-  border-radius: 6px;
+  border-radius: 8px;
 }
 
 .hidden {
   display: none !important;
 }
 
-/* ================= Top Toolbar (Functional Layer: Liquid Glass) ================= */
+/* ================= Minimal Topbar ================= */
 .topbar {
   position: sticky;
   top: 0;
@@ -148,10 +141,9 @@ body {
   padding: var(--space-2) clamp(16px, 2.5vw, 28px);
   padding-top: max(var(--space-2), env(safe-area-inset-top));
   background: var(--glass-bg);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
-  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  backdrop-filter: blur(22px) saturate(180%);
   border-bottom: 0.5px solid var(--glass-border);
-  box-shadow: inset 0 1px 0 var(--glass-highlight);
   gap: var(--space-3);
   flex-wrap: wrap;
 }
@@ -159,25 +151,25 @@ body {
 .brand {
   display: flex;
   align-items: center;
-  gap: var(--space-3);
+  gap: 10px;
 }
 
 .brand-logo {
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
   border-radius: 9px;
   background: var(--accent-fill);
   display: flex;
   align-items: center;
   justify-content: center;
   font-weight: 700;
-  font-size: 0.8125rem;
+  font-size: 0.75rem;
   letter-spacing: -0.02em;
   color: #ffffff;
 }
 
 .brand-title {
-  font-size: 1rem;
+  font-size: 0.975rem;
   font-weight: 600;
   letter-spacing: -0.015em;
   color: var(--label);
@@ -186,7 +178,7 @@ body {
 .topbar-actions {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: 6px;
   flex-wrap: wrap;
 }
 
@@ -194,72 +186,413 @@ body {
 .kb-pill {
   font-size: var(--text-caption-1);
   font-weight: 500;
-  padding: 5px 11px;
+  padding: 4px 10px;
   border-radius: var(--radius-pill);
-  background: var(--fill-2);
+  background: rgba(255, 255, 255, 0.72);
+  border: 0.5px solid var(--separator);
   color: var(--label-2);
   line-height: 1.25;
 }
 
 .status-pill.live {
   background: var(--green-tint);
+  border-color: transparent;
   color: var(--green-text);
 }
 
-/* ================= Split Workspace Layout (macOS-style) ================= */
+/* ================= Two-Mode Workspace Shell ================= */
 .workspace {
-  max-width: 960px;
+  flex: 1 1 auto;
+  width: 100%;
   margin: 0 auto;
-  padding: var(--space-5) clamp(16px, 2.5vw, 28px) max(var(--space-6), env(safe-area-inset-bottom));
+  padding: var(--space-4) clamp(16px, 2.5vw, 28px) max(var(--space-5), env(safe-area-inset-bottom));
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-5);
+  min-height: calc(100dvh - 54px);
+}
+
+/* Mode 1: 对话模式 — 极简居中，隐藏状态机、右侧证据栏和检索参数 */
+.workspace.mode-chat {
+  max-width: 860px;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.workspace.mode-chat #graphCard,
+.workspace.mode-chat #evidencePanel,
+.workspace.mode-chat #researchControls {
+  display: none !important;
+}
+
+/* Mode 2: 检索资料模式 — 展开状态机、右侧证据栏与检索参数 */
+.workspace.mode-research {
+  max-width: 1440px;
+  grid-template-columns: minmax(0, 1.65fr) minmax(330px, 390px);
   align-items: start;
 }
 
-.workspace.evidence-open {
-  max-width: 1440px;
-  grid-template-columns: minmax(0, 1.68fr) minmax(330px, 390px);
+.workspace.mode-research #graphCard,
+.workspace.mode-research #evidencePanel {
+  display: flex;
+}
+
+.workspace.mode-research #researchControls {
+  display: inline-flex;
 }
 
 .main-col {
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
-  height: calc(100dvh - 96px);
+  height: calc(100dvh - 90px);
+  min-height: 520px;
 }
 
 .side-col {
-  display: flex;
   flex-direction: column;
   gap: var(--space-4);
   position: sticky;
-  top: 74px;
-  max-height: calc(100dvh - 96px);
+  top: 72px;
+  max-height: calc(100dvh - 92px);
   overflow-y: auto;
   padding-bottom: var(--space-2);
 }
 
-.evidence-panel-head {
+/* ================= Chat Stage (Hero Centered Empty vs Active Stream) ================= */
+.chat-stage {
+  flex: 1 1 0;
+  min-height: 0;
   display: flex;
+  flex-direction: column;
+  width: 100%;
+}
+
+/* Empty state: vertically centered Hero + Floating Pill Composer + Mode Switcher */
+.workspace.is-empty .chat-stage {
+  justify-content: center;
   align-items: center;
-  justify-content: space-between;
-  padding: 2px var(--space-2) 0;
+  padding-bottom: 6vh;
 }
 
-.evidence-panel-title {
-  font-size: var(--text-footnote);
-  font-weight: 600;
-  color: var(--label-2);
-  letter-spacing: 0.01em;
+.workspace.is-empty .chat-stream {
+  display: none;
 }
 
-/* ================= Content Layer Cards (Opaque, No Glass) ================= */
-.card {
-  background: var(--bg-cell);
+.workspace.is-empty .hero-header {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin-bottom: 28px;
+  text-align: center;
+}
+
+.workspace.has-messages .hero-header {
+  display: none;
+}
+
+.hero-title {
+  font-size: clamp(1.75rem, 3vw, 2.25rem);
+  font-weight: 400;
+  letter-spacing: -0.02em;
+  color: var(--label);
+  line-height: 1.25;
+}
+
+.chat-stream {
+  flex: 1 1 0;
+  min-height: 0;
+  width: 100%;
+  max-width: 780px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  overflow-y: auto;
+  padding: var(--space-3) var(--space-2) var(--space-5);
+}
+
+.workspace.mode-research .chat-stream {
+  max-width: 100%;
+  background: rgba(255, 255, 255, 0.78);
   border: 0.5px solid var(--separator);
   border-radius: var(--radius-lg);
   padding: var(--space-4) var(--space-5);
+  margin-bottom: var(--space-3);
+}
+
+/* ================= Floating Pill Composer (Matches Reference Screenshot) ================= */
+.composer-wrap {
+  width: 100%;
+  max-width: 720px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  flex: 0 0 auto;
+}
+
+.workspace.mode-research .composer-wrap {
+  max-width: 100%;
+}
+
+.composer-card {
+  width: 100%;
+  background: #ffffff;
+  border: 1px solid rgba(15, 23, 42, 0.07);
+  border-radius: var(--radius-composer);
+  padding: 15px 16px 11px 18px;
+  box-shadow:
+    0 12px 36px rgba(59, 130, 246, 0.08),
+    0 2px 10px rgba(15, 23, 42, 0.04);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition: box-shadow var(--dur-fast) ease, border-color var(--dur-fast) ease;
+}
+
+.composer-card:focus-within {
+  border-color: rgba(0, 122, 255, 0.35);
+  box-shadow:
+    0 14px 40px rgba(0, 113, 236, 0.11),
+    0 2px 10px rgba(15, 23, 42, 0.05);
+}
+
+.composer-card.drag-over {
+  border-color: var(--accent);
+  background: #f5faff;
+}
+
+.composer-card textarea {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--label);
+  font-family: var(--font);
+  font-size: 0.96875rem;
+  line-height: 1.55;
+  padding: 2px 2px 4px;
+  resize: none;
+  min-height: 30px;
+  max-height: 168px;
+  overflow-y: auto;
+  outline: none;
+}
+
+.composer-card textarea::placeholder {
+  color: var(--placeholder);
+}
+
+.composer-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.composer-left,
+.composer-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* '+' icon button inside composer */
+.icon-circle-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-pill);
+  border: none;
+  background: transparent;
+  color: var(--label);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background var(--dur-fast) ease, transform var(--dur-fast) ease;
+}
+
+.icon-circle-btn:hover {
+  background: var(--fill-2);
+}
+
+.icon-circle-btn:active {
+  transform: scale(0.94);
+}
+
+/* Soft grey pill button inside composer (mirrors '共享屏幕' chip) */
+.composer-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--radius-pill);
+  border: none;
+  background: var(--fill-2);
+  color: var(--label);
+  font-family: var(--font);
+  font-size: var(--text-footnote);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--dur-fast) ease, transform var(--dur-fast) ease;
+}
+
+.composer-pill-btn:hover {
+  background: var(--fill-hover);
+}
+
+.composer-pill-btn:active {
+  transform: scale(0.97);
+}
+
+/* Research-only inline controls inside composer */
+.research-controls {
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* Right model selector button (mirrors 'Helium v') */
+.composer-model-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  border: none;
+  background: transparent;
+  color: var(--label);
+  font-family: var(--font);
+  font-size: var(--text-footnote);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--dur-fast) ease;
+}
+
+.composer-model-btn:hover {
+  background: var(--fill-2);
+}
+
+/* Circular send button */
+.send-circle-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-pill);
+  border: none;
+  background: var(--accent-fill);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: opacity var(--dur-fast) ease, transform var(--dur-fast) ease;
+}
+
+.send-circle-btn:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.send-circle-btn:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.send-circle-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.send-circle-btn.loading svg {
+  animation: pulse-op 1s ease-in-out infinite;
+}
+
+@keyframes pulse-op {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+/* ================= Two-Mode Switcher Below Composer (对话 | 检索资料) ================= */
+.mode-switch-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--radius-pill);
+}
+
+.mode-switch-btn {
+  min-height: 34px;
+  min-width: 66px;
+  padding: 0 16px;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--label-2);
+  font-family: var(--font);
+  font-size: var(--text-subhead);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
+}
+
+.mode-switch-btn:hover {
+  color: var(--label);
+}
+
+.mode-switch-btn.active {
+  background: #ffffff;
+  color: var(--label);
+  font-weight: 600;
+  box-shadow:
+    0 2px 10px rgba(15, 23, 42, 0.08),
+    0 0.5px 2px rgba(15, 23, 42, 0.05);
+}
+
+/* ================= Segmented Control (精简 / 审计 / 全量) ================= */
+.mode-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: var(--segment-track);
+  padding: 2px;
+  border-radius: 9px;
+}
+
+.mode-pill {
+  min-height: 26px;
+  min-width: 40px;
+  background: transparent;
+  border: none;
+  color: var(--label-2);
+  font-family: var(--font);
+  font-size: var(--text-caption-1);
+  font-weight: 500;
+  padding: 0 9px;
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
+}
+
+.mode-pill:hover {
+  color: var(--label);
+}
+
+.mode-pill.active {
+  background: var(--segment-selected);
+  color: var(--label);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1), 0 1px 4px rgba(0, 0, 0, 0.05);
+}
+
+/* ================= Cards (Research Mode: StateGraph + Evidence) ================= */
+.card {
+  background: rgba(255, 255, 255, 0.9);
+  border: 0.5px solid var(--separator);
+  border-radius: var(--radius-lg);
+  padding: var(--space-4) var(--space-5);
+  box-shadow: 0 4px 18px rgba(15, 23, 42, 0.03);
 }
 
 .card-header {
@@ -303,9 +636,10 @@ body {
   white-space: nowrap;
 }
 
-/* ================= StateGraph Pipeline Strip ================= */
+/* StateGraph Pipeline Strip */
 .graph-card {
   flex: 0 0 auto;
+  flex-direction: column;
   padding: var(--space-3) var(--space-4);
 }
 
@@ -331,7 +665,7 @@ body {
   background: var(--bg-2);
   border: 1px solid transparent;
   border-radius: var(--radius-md);
-  padding: 9px 11px;
+  padding: 8px 10px;
   transition: border-color var(--dur-fast) ease, background var(--dur-fast) ease;
 }
 
@@ -390,36 +724,7 @@ body {
   line-height: 1.55;
 }
 
-/* ================= Chat Workspace Card ================= */
-.chat-card {
-  flex: 1 1 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-.chat-stream {
-  flex: 1 1 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-4);
-  overflow-y: auto;
-  padding: var(--space-2) var(--space-2) var(--space-4) 0;
-  border-bottom: 0.5px solid var(--separator);
-  margin-bottom: var(--space-3);
-}
-
-.welcome-box {
-  margin: auto 0;
-  text-align: center;
-  padding: var(--space-6) var(--space-4);
-  font-size: var(--text-subhead);
-  color: var(--label-2);
-  border-radius: var(--radius-md);
-  background: var(--bg-2);
-}
-
+/* ================= Chat Messages ================= */
 .msg-row {
   display: flex;
   flex-direction: column;
@@ -470,92 +775,35 @@ body {
 }
 
 .msg-bubble {
-  max-width: 90%;
-  border-radius: 18px;
-  padding: 11px 15px;
+  max-width: 88%;
+  border-radius: 20px;
+  padding: 11px 16px;
   font-size: var(--text-subhead);
-  line-height: 1.68;
+  line-height: 1.7;
 }
 
 .msg-row.user .msg-bubble {
   background: var(--accent-fill);
   color: #ffffff;
-  border-bottom-right-radius: 5px;
+  border-bottom-right-radius: 6px;
   white-space: pre-wrap;
 }
 
 .msg-row.assistant .msg-bubble {
-  background: var(--bg-2);
+  background: rgba(255, 255, 255, 0.92);
+  border: 0.5px solid var(--separator);
   color: var(--label);
-  border-bottom-left-radius: 5px;
+  border-bottom-left-radius: 6px;
   width: 100%;
   max-width: 100%;
+  box-shadow: 0 2px 12px rgba(15, 23, 42, 0.03);
 }
 
-/* ================= Composer & Apple Segmented Controls ================= */
-.composer-area {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
-}
-
-.toolbar-row {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: var(--space-2);
-  flex-wrap: wrap;
-}
-
-/* Apple Segmented Control (web-build.md) */
-.mode-pills {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  background: var(--segment-track);
-  padding: 2px;
-  border-radius: 9px;
-}
-
-.mode-pill {
-  position: relative;
-  min-height: 28px;
-  min-width: 44px;
-  background: transparent;
-  border: none;
-  color: var(--label-2);
-  font-family: var(--font);
-  font-size: var(--text-caption-1);
-  font-weight: 500;
-  padding: 0 var(--space-3);
-  border-radius: var(--radius-xs);
-  cursor: pointer;
-  transition: background var(--dur-fast) ease, color var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
-}
-
-.mode-pill:hover {
-  color: var(--label);
-}
-
-.mode-pill.active {
-  background: var(--segment-selected);
-  color: var(--label);
-  font-weight: 600;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12), 0 2px 6px rgba(0, 0, 0, 0.06);
-}
-
-.mode-group {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  font-size: var(--text-caption-1);
-  color: var(--label-2);
-}
-
+/* ================= Form Controls & Buttons ================= */
 select,
 input[type="text"],
 input[type="password"],
-textarea {
+.modal textarea {
   background: var(--fill-2);
   color: var(--label);
   border: 1px solid transparent;
@@ -569,44 +817,21 @@ textarea {
 }
 
 select {
-  min-height: 32px;
-  padding: 4px 10px;
+  height: 30px;
+  padding: 0 10px;
   border-radius: 9px;
   font-size: var(--text-caption-1);
   font-weight: 500;
   cursor: pointer;
 }
 
-::placeholder {
-  color: var(--placeholder);
-}
-
 select:focus,
 input:focus,
-textarea:focus {
+.modal textarea:focus {
   border-color: var(--accent);
-  background: var(--bg-cell);
+  background: #ffffff;
 }
 
-.input-row {
-  display: flex;
-  gap: var(--space-2);
-  align-items: stretch;
-}
-
-.input-row textarea {
-  flex: 1;
-  resize: vertical;
-  min-height: 46px;
-  padding: 11px 14px;
-}
-
-.input-row.drag-over textarea {
-  border-color: var(--accent);
-  background: var(--accent-tint);
-}
-
-/* ================= Buttons (Apple Styles) ================= */
 .btn {
   display: inline-flex;
   align-items: center;
@@ -634,7 +859,6 @@ textarea:focus {
   cursor: not-allowed;
 }
 
-/* Prominent (1-2 per view) */
 .btn-primary {
   background: var(--accent-fill);
   color: #ffffff;
@@ -646,18 +870,6 @@ textarea:focus {
   opacity: 0.92;
 }
 
-/* Tinted */
-.btn-tinted {
-  background: var(--fill-2);
-  color: var(--accent-text);
-  border-radius: var(--radius-md);
-}
-
-.btn-tinted:hover:not(:disabled) {
-  background: var(--fill-hover);
-}
-
-/* Quiet Toolbar Action */
 .btn-toolbar {
   background: transparent;
   color: var(--label);
@@ -670,7 +882,6 @@ textarea:focus {
   background: var(--fill-2);
 }
 
-/* Neutral Secondary */
 .btn-ghost {
   background: var(--fill-2);
   color: var(--label);
@@ -694,12 +905,6 @@ textarea:focus {
 
 .btn-destructive-text:hover:not(:disabled) {
   background: var(--red-tint);
-}
-
-.attach-btn {
-  min-width: 44px;
-  padding: 0 12px;
-  font-size: 1rem;
 }
 
 /* ================= Markdown & Citations ================= */
@@ -748,7 +953,7 @@ textarea:focus {
 }
 
 .md-content pre.code-block {
-  background: var(--bg-cell);
+  background: var(--bg-2);
   border: 0.5px solid var(--separator);
   border-radius: var(--radius-sm);
   padding: 11px 13px;
@@ -846,7 +1051,7 @@ textarea:focus {
   object-fit: cover;
 }
 
-/* ================= Right Inspector Column ================= */
+/* ================= Right Evidence Column ================= */
 .empty-small {
   color: var(--label-2);
   font-size: var(--text-footnote);
@@ -867,7 +1072,7 @@ textarea:focus {
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
-  max-height: 320px;
+  max-height: 360px;
   overflow-y: auto;
   padding-right: 2px;
 }
@@ -1038,7 +1243,7 @@ textarea:focus {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.42);
+  background: rgba(15, 23, 42, 0.32);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1058,7 +1263,7 @@ textarea:focus {
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
-  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.2);
+  box-shadow: 0 20px 48px rgba(15, 23, 42, 0.16);
 }
 
 .modal-header {
@@ -1219,11 +1424,11 @@ textarea:focus {
   flex-wrap: wrap;
 }
 
-/* ================= Session Drawer (Functional Layer: Liquid Glass Sidebar) ================= */
+/* ================= Session Drawer (Liquid Glass Sidebar) ================= */
 .session-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.35);
+  background: rgba(15, 23, 42, 0.28);
   z-index: 55;
 }
 
@@ -1234,16 +1439,16 @@ textarea:focus {
   bottom: 0;
   width: 300px;
   max-width: 86vw;
-  background: var(--glass-bg);
+  background: rgba(255, 255, 255, 0.82);
   -webkit-backdrop-filter: blur(24px) saturate(180%);
   backdrop-filter: blur(24px) saturate(180%);
-  border-right: 0.5px solid var(--glass-border);
+  border-right: 0.5px solid var(--separator);
   z-index: 60;
   display: flex;
   flex-direction: column;
   padding: max(var(--space-4), env(safe-area-inset-top)) var(--space-4) max(var(--space-4), env(safe-area-inset-bottom));
   gap: var(--space-3);
-  box-shadow: 8px 0 28px rgba(0, 0, 0, 0.14);
+  box-shadow: 8px 0 28px rgba(15, 23, 42, 0.12);
 }
 
 .session-drawer-head {
@@ -1341,26 +1546,22 @@ textarea:focus {
   padding-top: var(--space-3);
 }
 
-/* ================= Responsive Breakpoints ================= */
+/* ================= Responsive ================= */
 @media (max-width: 1080px) {
-  .workspace,
-  .workspace.evidence-open {
+  .workspace.mode-research {
     grid-template-columns: 1fr;
   }
   .main-col {
     height: auto;
+    min-height: calc(100dvh - 110px);
   }
   .side-col {
     position: static;
     max-height: none;
     overflow-y: visible;
   }
-  .chat-card {
-    min-height: 480px;
-  }
-  .chat-stream {
-    min-height: 280px;
-    max-height: 560px;
+  .workspace.has-messages .chat-stream {
+    max-height: 58dvh;
   }
 }
 
@@ -1383,35 +1584,24 @@ textarea:focus {
     gap: 6px;
   }
   .workspace {
-    padding: var(--space-3) var(--space-3) max(var(--space-6), env(safe-area-inset-bottom));
+    padding: var(--space-3) var(--space-3) max(var(--space-5), env(safe-area-inset-bottom));
     gap: var(--space-3);
   }
-  .card {
-    padding: var(--space-4);
-    border-radius: 18px;
+  .composer-card {
+    border-radius: 22px;
+    padding: 13px 14px 10px 15px;
   }
-  /* Touch targets >= 44px on compact viewports (buttons.md) */
-  .btn,
-  .mode-pill,
-  select {
-    min-height: 36px;
-  }
-  .btn-primary,
-  .attach-btn {
-    min-height: 44px;
-  }
-  .chat-card {
-    min-height: 420px;
-  }
-  .chat-stream {
-    min-height: 240px;
+  .send-circle-btn,
+  .icon-circle-btn {
+    width: 40px;
+    height: 40px;
   }
   .dag-row {
     grid-template-columns: 1fr;
   }
 }
 
-/* ================= System Accessibility Preferences ================= */
+/* ================= Accessibility Preferences ================= */
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -1434,8 +1624,8 @@ textarea:focus {
 
 @media (prefers-contrast: more) {
   :root {
-    --label-2: rgba(60, 60, 67, 0.85);
-    --label-3: rgba(60, 60, 67, 0.7);
-    --separator: rgba(60, 60, 67, 0.55);
+    --label-2: rgba(60, 60, 67, 0.88);
+    --label-3: rgba(60, 60, 67, 0.72);
+    --separator: rgba(60, 60, 67, 0.45);
   }
 }

@@ -1,9 +1,10 @@
 const NODES = ["planner", "executor", "critic", "reporter"];
 
-let currentAgentMode = "auto";
+let currentAgentMode = localStorage.getItem("lumina-workspace-mode") === "research" ? "research" : "chat";
 let currentReportStyle = localStorage.getItem("lumina-report-style") || localStorage.getItem("deepsight-report-style") || "concise";
 let chatHistory = []; // [{ role: "user"|"assistant", content: "..." }]
 let currentSessionId = null;
+let allowKeyUpdate = true;
 
 async function apiFetch(url, options = {}) {
   const res = await fetch(url, { credentials: "same-origin", ...options });
@@ -30,32 +31,57 @@ const elBtnRun = document.getElementById("btnRun");
 const elGraphCard = document.getElementById("graphCard");
 const elGraphStatusText = document.getElementById("graphStatusText");
 const elSubQueryBox = document.getElementById("subQueryBox");
-
-function setGraphVisible(visible) {
-  if (elGraphCard) elGraphCard.classList.toggle("hidden", !visible);
-}
 const elChatStream = document.getElementById("chatStream");
+const elHeroTitle = document.getElementById("heroTitle");
 const elMemoryTag = document.getElementById("memoryTag");
 const elWorkspace = document.getElementById("workspace");
 const elEvidencePanel = document.getElementById("evidencePanel");
-const elBtnToggleEvidence = document.getElementById("btnToggleEvidence");
-const elEvidenceTotalBadge = document.getElementById("evidenceTotalBadge");
 const elImageEvidenceCard = document.getElementById("imageEvidenceCard");
 const elTextEvidenceCard = document.getElementById("textEvidenceCard");
 const elTextEvidenceList = document.getElementById("textEvidenceList");
 const elImageEvidenceList = document.getElementById("imageEvidenceList");
 const elDocCountBadge = document.getElementById("docCountBadge");
 const elImgCountBadge = document.getElementById("imgCountBadge");
-let evidenceOpen = false;
-let lastEvidenceCount = 0;
+const elComposerModelText = document.getElementById("composerModelText");
+const elBtnComposerModel = document.getElementById("btnComposerModel");
+const elBtnComposerKb = document.getElementById("btnComposerKb");
 
-function setEvidenceOpen(open) {
-  evidenceOpen = Boolean(open);
-  if (elEvidencePanel) elEvidencePanel.classList.toggle("hidden", !evidenceOpen);
-  if (elWorkspace) elWorkspace.classList.toggle("evidence-open", evidenceOpen);
-  if (elBtnToggleEvidence) {
-    elBtnToggleEvidence.setAttribute("aria-expanded", evidenceOpen ? "true" : "false");
+function setWorkspaceMode(mode, persist = true) {
+  const next = mode === "research" ? "research" : "chat";
+  currentAgentMode = next;
+  if (persist) localStorage.setItem("lumina-workspace-mode", next);
+  if (elWorkspace) {
+    elWorkspace.classList.toggle("mode-chat", next === "chat");
+    elWorkspace.classList.toggle("mode-research", next === "research");
   }
+  if (elHeroTitle) {
+    elHeroTitle.textContent = next === "research" ? "想从知识库检索什么资料？" : "需要我为你做些什么？";
+  }
+  if (elQueryInput) {
+    elQueryInput.placeholder =
+      next === "research"
+        ? "输入检索问题，或拖拽文档 / 图片入库…"
+        : "输入问题，或拖拽文件 / 图片…";
+  }
+  document.querySelectorAll("#agentModePills .mode-switch-btn").forEach((btn) => {
+    const active = btn.getAttribute("data-mode") === next;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+  });
+}
+
+function syncEmptyState() {
+  if (!elWorkspace || !elChatStream) return;
+  const hasMsgs = elChatStream.querySelectorAll(".msg-row").length > 0;
+  elWorkspace.classList.toggle("is-empty", !hasMsgs);
+  elWorkspace.classList.toggle("has-messages", hasMsgs);
+}
+
+function autoResizeTextarea() {
+  if (!elQueryInput) return;
+  elQueryInput.style.height = "auto";
+  elQueryInput.style.height = `${Math.min(168, Math.max(30, elQueryInput.scrollHeight))}px`;
 }
 
 // ---------------- 历史会话管理（localStorage） ----------------
@@ -140,23 +166,21 @@ function appendAssistantBubble(text) {
     <div class="msg-bubble md-content">${renderMarkdown(text)}</div>
   `;
   elChatStream.appendChild(row);
+  syncEmptyState();
 }
 
 function showWelcome() {
-  elChatStream.innerHTML = `<div class="welcome-box" id="welcomeBox">输入问题，或导入文档开始深度研究。</div>`;
+  elChatStream.innerHTML = "";
+  syncEmptyState();
 }
 
 function resetEvidencePanel() {
-  lastEvidenceCount = 0;
   elDocCountBadge.textContent = "0";
   elImgCountBadge.textContent = "0";
-  if (elEvidenceTotalBadge) elEvidenceTotalBadge.textContent = "0";
-  if (elBtnToggleEvidence) elBtnToggleEvidence.classList.add("hidden");
   if (elImageEvidenceCard) elImageEvidenceCard.classList.remove("hidden");
   if (elTextEvidenceCard) elTextEvidenceCard.classList.remove("hidden");
   elTextEvidenceList.innerHTML = `<div class="empty-small">暂无检索证据</div>`;
   elImageEvidenceList.innerHTML = `<div class="empty-small">暂无图像证据</div>`;
-  setEvidenceOpen(false);
 }
 
 function loadSession(id) {
@@ -348,7 +372,10 @@ function renderMarkdown(md) {
 
 function updateMemoryCounter() {
   const turns = Math.floor(chatHistory.length / 2);
-  elMemoryTag.textContent = `记忆 ${turns} 轮`;
+  if (elMemoryTag) {
+    elMemoryTag.textContent = `记忆 ${turns} 轮`;
+    elMemoryTag.classList.toggle("hidden", turns === 0);
+  }
 }
 
 async function refreshStatus() {
@@ -359,13 +386,16 @@ async function refreshStatus() {
     if (data.is_live_llm) {
       elEngineBadge.textContent = `真实模型 · ${data.model}`;
       elEngineBadge.classList.add("live");
+      if (elComposerModelText) elComposerModelText.textContent = data.model || "Lumina";
     } else {
       elEngineBadge.textContent = "离线 Mock";
       elEngineBadge.classList.remove("live");
+      if (elComposerModelText) elComposerModelText.textContent = "离线 Mock";
     }
     elKbBadge.textContent = `${data.text_chunk_count} 文本 · ${data.image_chunk_count} 图像`;
+    allowKeyUpdate = data.allow_key_update !== false;
     const keyBtn = document.getElementById("btnOpenKey");
-    if (keyBtn) keyBtn.classList.toggle("hidden", data.allow_key_update === false);
+    if (keyBtn) keyBtn.classList.toggle("hidden", !allowKeyUpdate);
     const lockBtn = document.getElementById("btnLock");
     if (lockBtn) lockBtn.classList.toggle("hidden", !data.auth_required);
   } catch (err) {
@@ -374,12 +404,12 @@ async function refreshStatus() {
 }
 
 function resetDagUI() {
-  setGraphVisible(false);
   for (const n of NODES) {
     const card = document.getElementById(`node-${n}`);
     card.classList.remove("running", "done");
     document.getElementById(`time-${n}`).textContent = "--";
   }
+  elGraphStatusText.textContent = "检索状态机就绪";
   elSubQueryBox.classList.add("hidden");
   elSubQueryBox.innerHTML = "";
 }
@@ -388,10 +418,7 @@ function renderEvidences(textEvs, imgEvs) {
   const total = textEvs.length + imgEvs.length;
   elDocCountBadge.textContent = textEvs.length;
   elImgCountBadge.textContent = imgEvs.length;
-  if (elEvidenceTotalBadge) elEvidenceTotalBadge.textContent = total;
-  if (elBtnToggleEvidence) elBtnToggleEvidence.classList.toggle("hidden", total === 0);
 
-  // 仅显示有召回结果的模态卡片；两者都为空时保留空状态占位
   if (elImageEvidenceCard) elImageEvidenceCard.classList.toggle("hidden", total > 0 && imgEvs.length === 0);
   if (elTextEvidenceCard) elTextEvidenceCard.classList.toggle("hidden", total > 0 && textEvs.length === 0);
 
@@ -427,19 +454,9 @@ function renderEvidences(textEvs, imgEvs) {
       </div>
     `).join("");
   }
-
-  // 当本轮首次召回出证据时自动展开，无证据时保持收起
-  if (total > 0 && lastEvidenceCount === 0) {
-    setEvidenceOpen(true);
-  } else if (total === 0) {
-    setEvidenceOpen(false);
-  }
-  lastEvidenceCount = total;
 }
 
 function appendUserBubble(text, images = [], docNames = []) {
-  const wb = document.getElementById("welcomeBox");
-  if (wb) wb.remove();
   const row = document.createElement("div");
   row.className = "msg-row user";
   const imgs = images.length
@@ -458,6 +475,7 @@ function appendUserBubble(text, images = [], docNames = []) {
     ${bubble}
   `;
   elChatStream.appendChild(row);
+  syncEmptyState();
   elChatStream.scrollTop = elChatStream.scrollHeight;
 }
 
@@ -623,22 +641,25 @@ async function sendMessage() {
   }
 
   elQueryInput.value = "";
+  autoResizeTextarea();
   resetDagUI();
-  lastEvidenceCount = 0;
+  const attachmentIds = [...imageAtts, ...docAtts].map((a) => a.file_id);
+  const historyUserLabel = query || `[发送附件: ${[...imageAtts, ...docAtts].map((a) => a.filename).join(", ")}]`;
+  const forceMode = docAtts.length ? "research" : currentAgentMode;
+  if (forceMode === "research" && currentAgentMode !== "research") {
+    setWorkspaceMode("research");
+  }
   appendUserBubble(
     query,
     imageAtts.map((a) => a.url),
     docAtts.map((a) => a.filename)
   );
-  const attachmentIds = [...imageAtts, ...docAtts].map((a) => a.file_id);
-  const historyUserLabel = query || `[发送附件: ${[...imageAtts, ...docAtts].map((a) => a.filename).join(", ")}]`;
-  const forceMode = docAtts.length && currentAgentMode === "auto" ? "research" : currentAgentMode;
   pendingAttachments = [];
   renderAttachBar();
   const assistantUI = createAssistantPlaceholder();
 
   elBtnRun.disabled = true;
-  elBtnRun.textContent = "生成中...";
+  elBtnRun.classList.add("loading");
 
   try {
     const resp = await apiFetch("/api/agent/stream", {
@@ -677,7 +698,7 @@ async function sendMessage() {
     assistantUI.bubble.innerHTML = `<span class="muted-text">请求异常: ${escapeHtml(err.message)}</span>`;
   } finally {
     elBtnRun.disabled = false;
-    elBtnRun.textContent = "发送";
+    elBtnRun.classList.remove("loading");
     elChatStream.scrollTop = elChatStream.scrollHeight;
   }
 }
@@ -686,30 +707,25 @@ function handleStreamEvent(ev, userQuery, ui) {
   if (ev.type === "route_decision") {
     elGraphStatusText.textContent = ev.reason;
     if (ev.route === "chat") {
-      setGraphVisible(false);
-      ui.meta.innerHTML = `<span class="route-tag chat">💬 日常对话 Agent</span><span class="muted-text">${escapeHtml(ev.reason)}</span>`;
-      ui.bubble.innerHTML = `<span class="muted-text">正在结合上下文与日常工具生成回复...</span>`;
+      ui.meta.innerHTML = `<span class="route-tag chat">💬 对话模式</span><span class="muted-text">${escapeHtml(ev.reason)}</span>`;
+      ui.bubble.innerHTML = `<span class="muted-text">正在结合上下文生成回复...</span>`;
     } else {
-      setGraphVisible(true);
-      ui.meta.innerHTML = `<span class="route-tag research">🔬 StateGraph 深度研究</span><span class="muted-text">${escapeHtml(ev.reason)}</span>`;
-      ui.bubble.innerHTML = `<span class="muted-text">正在启动四节点有向图状态机检索知识库...</span>`;
+      ui.meta.innerHTML = `<span class="route-tag research">🔬 检索资料</span><span class="muted-text">${escapeHtml(ev.reason)}</span>`;
+      ui.bubble.innerHTML = `<span class="muted-text">正在启动四节点状态机检索知识库...</span>`;
     }
   } else if (ev.type === "chat_reply") {
-    setGraphVisible(false);
     const toolsHtml = (ev.used_tools || [])
       .map((t) => `<span class="tool-call-badge">🛠 已调用工具: ${escapeHtml(t.name)}</span>`)
       .join("");
-    const routeLabel = ev.route === "vision" ? "👁 多模态视觉理解" : "💬 日常对话 Agent";
+    const routeLabel = ev.route === "vision" ? "👁 多模态视觉理解" : "💬 对话模式";
     ui.meta.innerHTML = `<span class="route-tag chat">${routeLabel}</span>${toolsHtml}`;
     ui.bubble.innerHTML = renderMarkdown(ev.reply_markdown);
-    resetEvidencePanel();
 
     chatHistory.push({ role: "user", content: userQuery });
     chatHistory.push({ role: "assistant", content: ev.reply_markdown });
     updateMemoryCounter();
     persistCurrentSession();
   } else if (ev.type === "node_start") {
-    setGraphVisible(true);
     const nodeEl = document.getElementById(`node-${ev.node}`);
     if (nodeEl) {
       nodeEl.classList.remove("done");
@@ -759,16 +775,10 @@ function handleStreamEvent(ev, userQuery, ui) {
   }
 }
 
-// 模式胶囊切换：路由模式 (自动/对话/研究) 与 呈现模式 (精简/审计/全量) 独立控制
-document.querySelectorAll("#agentModePills .mode-pill").forEach((btn) => {
+// 两种工作模式切换：对话 / 检索资料
+document.querySelectorAll("#agentModePills .mode-switch-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
-    document.querySelectorAll("#agentModePills .mode-pill").forEach((b) => {
-      b.classList.remove("active");
-      b.setAttribute("aria-pressed", "false");
-    });
-    btn.classList.add("active");
-    btn.setAttribute("aria-pressed", "true");
-    currentAgentMode = btn.getAttribute("data-mode");
+    setWorkspaceMode(btn.getAttribute("data-mode"));
   });
 });
 
@@ -793,6 +803,21 @@ document.querySelectorAll("#reportStylePills .mode-pill").forEach((btn) => {
   });
 });
 
+// 输入框内快捷按钮：知识库 & 模型设置
+if (elBtnComposerKb) {
+  elBtnComposerKb.addEventListener("click", () => {
+    document.getElementById("ingestModal").classList.remove("hidden");
+    loadUploadList();
+  });
+}
+if (elBtnComposerModel) {
+  elBtnComposerModel.addEventListener("click", () => {
+    if (allowKeyUpdate) {
+      document.getElementById("keyModal").classList.remove("hidden");
+    }
+  });
+}
+
 // 会话管理交互
 document.getElementById("btnNewSession").addEventListener("click", startNewSession);
 document.getElementById("btnOpenSessions").addEventListener("click", openSessionDrawer);
@@ -810,25 +835,12 @@ document.getElementById("sessionList").addEventListener("click", (e) => {
   if (item) loadSession(item.getAttribute("data-session-id"));
 });
 
-// 状态机与证据面板展开 / 收起
-const elBtnCloseGraph = document.getElementById("btnCloseGraph");
-if (elBtnCloseGraph) {
-  elBtnCloseGraph.addEventListener("click", () => setGraphVisible(false));
-}
-if (elBtnToggleEvidence) {
-  elBtnToggleEvidence.addEventListener("click", () => setEvidenceOpen(!evidenceOpen));
-}
-const elBtnCloseEvidence = document.getElementById("btnCloseEvidence");
-if (elBtnCloseEvidence) {
-  elBtnCloseEvidence.addEventListener("click", () => setEvidenceOpen(false));
-}
-
-// 点击报告角标自动展开并高亮右侧证据卡片
+// 点击报告角标自动切到「检索资料」模式并高亮右侧证据卡片
 document.addEventListener("click", (e) => {
   const pill = e.target.closest(".cite-pill");
   if (pill) {
     const cid = pill.getAttribute("data-cid");
-    setEvidenceOpen(true);
+    setWorkspaceMode("research");
     const target = document.getElementById(`ev-${cid}`);
     if (target) {
       target.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -845,13 +857,7 @@ document.addEventListener("click", (e) => {
   }
 });
 
-document.querySelectorAll(".chip").forEach((chip) => {
-  chip.addEventListener("click", () => {
-    elQueryInput.value = chip.getAttribute("data-q");
-    sendMessage();
-  });
-});
-
+elQueryInput.addEventListener("input", autoResizeTextarea);
 elBtnRun.addEventListener("click", sendMessage);
 elQueryInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey) {
@@ -859,6 +865,9 @@ elQueryInput.addEventListener("keydown", (e) => {
     sendMessage();
   }
 });
+
+setWorkspaceMode(currentAgentMode, false);
+syncEmptyState();
 
 // 文档管理：列出 / 删除已上传与内置示例文档
 async function loadUploadList() {
