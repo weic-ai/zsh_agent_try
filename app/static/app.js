@@ -26,7 +26,6 @@ async function apiFetch(url, options = {}) {
 const elEngineBadge = document.getElementById("engineBadge");
 const elKbBadge = document.getElementById("kbBadge");
 const elQueryInput = document.getElementById("queryInput");
-const elRetrievalMode = document.getElementById("retrievalMode");
 const elResearchFolderSelect = document.getElementById("researchFolderSelect");
 const elBtnRun = document.getElementById("btnRun");
 const elGraphCard = document.getElementById("graphCard");
@@ -751,7 +750,7 @@ async function sendMessage() {
       body: JSON.stringify({
         query,
         agent_mode: forceMode,
-        retrieval_mode: elRetrievalMode.value,
+        retrieval_mode: "hybrid",
         report_style: currentReportStyle,
         folder: elResearchFolderSelect ? elResearchFolderSelect.value : "",
         max_iterations: 2,
