@@ -1,7 +1,7 @@
 """从零手写轻量级有向图状态机编排引擎 (StateGraph).
 
-面试考点提示：
-为什么不用死板的 `while True` 循环，而是手写有向图状态机（类似 LangGraph 内核）？
+核心设计：
+相比直接手写 `while True` 循环，有向图状态机提供：
 1. 显式控制流：把 Agent 拆为职责单一的节点（Planner / Executor / Critic / Reporter），
    节点之间通过确定性边 (Edge) 或条件边 (Conditional Edge) 流转，方便单测与故障隔离；
 2. 硬熔断防死循环：引擎层内置 `max_steps` 步数上限，彻底杜绝无限递归把 Token 额度烧光；

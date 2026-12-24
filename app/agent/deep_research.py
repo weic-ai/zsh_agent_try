@@ -1,6 +1,6 @@
 """DeepSight 核心大脑：Planner -> Executor -> Critic -> Reporter 四节点深度研究闭环.
 
-面试高频亮点设计：
+核心节点设计：
 1. Planner（子问题拆解）：将复杂复合问题拆解为 2~3 个正交检索子问题，覆盖精确术语与跨模态架构图需求；
 2. Executor（动作指纹去重 + 并发双路检索）：计算 `sha1(normalized_query)` 动作指纹，拦截重复无效查询，
    并通过 `asyncio.gather` 并发执行多路 BM25 + Vector + RRF 检索；

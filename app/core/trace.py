@@ -1,10 +1,9 @@
 """全链路可观测性 (Observability & Tracing) 基础组件.
 
-面试考点提示：
-为什么手写 Tracing 很加分？
+设计说明：
 Agent 一次问答往往包含 5~15 次内部调用（规划、多次检索、工具执行、幻觉校验）。
-线上出问题（回答慢、Token 暴涨、工具报错）时，没有 Span 级追踪根本无法定位瓶颈。
-这里用 Python contextvars + 上下文管理器实现轻量级 OpenTelemetry 风格的链路追踪。
+线上出现延迟飙升、Token 异常或工具报错时，需要 Span 级追踪来快速定位瓶颈。
+本模块基于上下文管理器实现轻量级 OpenTelemetry 风格的链路追踪。
 """
 
 from __future__ import annotations

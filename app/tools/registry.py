@@ -1,12 +1,10 @@
 """基于反射 (inspect) 与 Pydantic v2 的自动化 Tool 注册中心.
 
-面试考点提示：
-初级写法：手写一大坨 JSON 字典传给大模型的 `tools` 参数，一旦函数改名或加参数极易不一致。
-工业级写法：
+核心设计：
+相比手写静态 JSON 字典传给大模型的 `tools` 参数（函数改名或加参数时容易不一致）：
 1. 用 `@registry.register` 装饰普通 Python 同步/异步函数，通过 `inspect.signature` + `Pydantic`
    自动生成符合 OpenAI / MCP 规范的 JSON Schema；
-2. 大模型返回的参数经常有幻觉（缺字段、类型错、JSON 截断），不能直接 `func(**args)` 导致服务崩溃，
-   必须先过 Pydantic 强类型校验，校验失败时将结构化报错回传给大模型触发 Self-Correction（自我纠错）！
+2. 对大模型返回的工具参数先执行 Pydantic 强类型校验，校验失败时将结构化报错回传给大模型触发 Self-Correction（自我纠错），避免非法参数直接引发服务异常。
 """
 
 from __future__ import annotations

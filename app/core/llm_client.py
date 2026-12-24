@@ -1,6 +1,6 @@
 """工业级异步 LLM 客户端（兼容 DeepSeek / 通义千问 / OpenAI 接口 + 本地 Mock 引擎）.
 
-面试考点提示：
+核心机制：
 1. 指数退避重试 (Exponential Backoff with Jitter)：大模型 API 极易遇到 429 限流或 502/503 抖动，
    固定间隔重试容易造成“惊群效应”，必须采用 `base * 2^attempt + random_jitter`；
 2. 统一消息与 Tool Call 抽象：屏蔽不同厂商微小的字段差异，并自动将 Token 消耗写入 TraceSpan。
