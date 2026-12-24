@@ -447,13 +447,13 @@ body {
 }
 
 /* Desktop: hide duplicate topbar brand & expand button while sidebar is open */
-.expand-sidebar-btn,
-.topbar-brand {
+.topbar .expand-sidebar-btn,
+.topbar .topbar-brand {
   display: none;
 }
 
-.app-shell.sidebar-collapsed .expand-sidebar-btn,
-.app-shell.sidebar-collapsed .topbar-brand {
+.app-shell.sidebar-collapsed .topbar .expand-sidebar-btn,
+.app-shell.sidebar-collapsed .topbar .topbar-brand {
   display: inline-flex;
 }
 
@@ -2064,8 +2064,8 @@ input:focus,
     opacity: 1;
     pointer-events: auto;
   }
-  .expand-sidebar-btn,
-  .topbar-brand {
+  .topbar .expand-sidebar-btn,
+  .topbar .topbar-brand {
     display: inline-flex;
   }
   .session-del {

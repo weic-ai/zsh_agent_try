@@ -24,7 +24,6 @@ async function apiFetch(url, options = {}) {
 }
 
 const elEngineBadge = document.getElementById("engineBadge");
-const elKbBadge = document.getElementById("kbBadge");
 const elQueryInput = document.getElementById("queryInput");
 const elResearchFolderSelect = document.getElementById("researchFolderSelect");
 const elBtnRun = document.getElementById("btnRun");
@@ -47,7 +46,6 @@ const elBtnComposerModel = document.getElementById("btnComposerModel");
 const elBtnComposerKb = document.getElementById("btnComposerKb");
 const elAppShell = document.getElementById("appShell");
 const elSessionOverlay = document.getElementById("sessionOverlay");
-const elSidebarKbCount = document.getElementById("sidebarKbCount");
 const elSidebarFolderList = document.getElementById("sidebarFolderList");
 const elSessionCountMeta = document.getElementById("sessionCountMeta");
 const elSessionSearchWrap = document.getElementById("sessionSearchWrap");
@@ -471,9 +469,6 @@ async function refreshStatus() {
       elEngineBadge.classList.remove("live");
       if (elComposerModelText) elComposerModelText.textContent = "离线 Mock";
     }
-    const kbText = `${data.text_chunk_count} 文本 · ${data.image_chunk_count} 图像`;
-    elKbBadge.textContent = kbText;
-    if (elSidebarKbCount) elSidebarKbCount.textContent = kbText;
     syncFolderSelectors(data.folders || []);
     allowKeyUpdate = data.allow_key_update !== false;
     const keyBtn = document.getElementById("btnOpenKey");
@@ -1070,7 +1065,7 @@ function renderUploadListFiltered() {
   if (!visible.length) {
     const msg = activeFolderFilter
       ? `文件夹「${escapeHtml(activeFolderFilter)}」中暂无资料，可勾选其他资料移入，或直接上传到此文件夹。`
-      : "当前知识库为空（0 文本 · 0 图像），点击下方按钮即可上传文件或粘贴文本入库。";
+      : "当前知识库为空，点击下方按钮即可上传文件或粘贴文本入库。";
     box.innerHTML = `<div class="empty-small">${msg}</div>`;
     updateBatchFolderBar();
     return;
@@ -1081,16 +1076,17 @@ function renderUploadListFiltered() {
       const kindLabel = it.kind === "image" ? "图片" : "文档";
       const folder = (it.category || "未分类").trim() || "未分类";
       const lookupId = it.doc_id || it.file_id || "";
+      const fileUrl = it.url || "";
       const checked = selectedDocIds.has(lookupId) ? " checked" : "";
       return `
-        <div class="upload-item" data-view-id="${escapeHtml(lookupId)}" role="button" tabindex="0" title="点击查看内容">
+        <div class="upload-item" data-view-id="${escapeHtml(lookupId)}" data-view-url="${escapeHtml(fileUrl)}" role="button" tabindex="0" title="${fileUrl ? "点击直接打开源文件" : "点击查看内容"}">
           <input class="doc-check" type="checkbox" data-select-id="${escapeHtml(lookupId)}"${checked} aria-label="选择文档" />
           <div class="upload-item-main">
             <div class="upload-item-name" title="${escapeHtml(it.filename || "")}">${escapeHtml(it.filename || "未命名")}</div>
             <div class="upload-item-meta">${escapeHtml(folder)} · ${kindLabel}</div>
           </div>
           <div class="upload-actions">
-            <button class="upload-view-btn" type="button" data-view-id="${escapeHtml(lookupId)}" title="查看内容">查看</button>
+            <button class="upload-view-btn" type="button" data-view-id="${escapeHtml(lookupId)}" data-view-url="${escapeHtml(fileUrl)}" title="${fileUrl ? "直接打开源文件" : "查看内容"}">查看</button>
             <button class="upload-edit-btn" type="button" data-edit-id="${escapeHtml(lookupId)}"
               data-edit-title="${escapeHtml(it.filename || "")}"
               data-edit-folder="${escapeHtml(folder)}" title="重命名或更改文件夹">编辑</button>
@@ -1587,7 +1583,12 @@ elUploadListBox.addEventListener("click", async (e) => {
 
   const viewTarget = e.target.closest("[data-view-id]");
   if (viewTarget) {
-    openDocumentPreview(viewTarget.getAttribute("data-view-id"));
+    const url = viewTarget.getAttribute("data-view-url");
+    if (url) {
+      window.open(url, "_blank", "noopener,noreferrer");
+    } else {
+      openDocumentPreview(viewTarget.getAttribute("data-view-id"));
+    }
   }
 });
 
@@ -1596,7 +1597,12 @@ elUploadListBox.addEventListener("keydown", (e) => {
     const item = e.target.closest(".upload-item[data-view-id]");
     if (item && !e.target.closest("[data-del-type]") && !e.target.closest("[data-edit-id]") && !e.target.closest("[data-select-id]")) {
       e.preventDefault();
-      openDocumentPreview(item.getAttribute("data-view-id"));
+      const url = item.getAttribute("data-view-url");
+      if (url) {
+        window.open(url, "_blank", "noopener,noreferrer");
+      } else {
+        openDocumentPreview(item.getAttribute("data-view-id"));
+      }
     }
   }
 });
