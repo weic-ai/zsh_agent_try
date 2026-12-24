@@ -6,11 +6,22 @@ let webSearchEnabled = localStorage.getItem("lumina-web-search") === "1";
 let chatHistory = []; // [{ id, role: "user"|"assistant", content: "...", quoteExcerpt?: "..." }]
 let currentSessionId = null;
 let allowKeyUpdate = true;
-let isStreaming = false;
-let activeAbortController = null;
+const activeStreams = new Map(); // sessionId -> { sessionId, abortCtrl, reqCtx, ui, lastMetaHtml, lastBubbleHtml, deleted }
 let activeFollowUp = null; // { msgId, excerpt, fullText }
 let currentSessionUpdatedAt = 0;
 let cloudSyncReady = false;
+
+function makeSessionId() {
+  return `s-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function isCurrentSessionStreaming() {
+  return Boolean(currentSessionId && activeStreams.has(currentSessionId));
+}
+
+function hasAnyActiveStream() {
+  return activeStreams.size > 0;
+}
 
 function makeMsgId() {
   return `m-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -244,10 +255,10 @@ async function syncCloudSessions({ reloadActive = false } = {}) {
       remoteSessions = Array.isArray(data.sessions) ? data.sessions : [];
     }
 
+    if (hasAnyActiveStream()) return;
+
     writeSessions(remoteSessions);
     renderSessionList();
-
-    if (isStreaming) return;
 
     if (currentSessionId) {
       const remoteActive = sessionsCache.find((s) => s.id === currentSessionId);
@@ -307,7 +318,7 @@ function persistCurrentSession() {
   const firstUser = chatHistory.find((m) => m.role === "user");
   const title = (firstUser ? firstUser.content : "新会话").replace(/\s+/g, " ").trim().slice(0, 22) || "新会话";
   if (!currentSessionId) {
-    currentSessionId = `s-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    currentSessionId = makeSessionId();
   }
   const now = Date.now();
   currentSessionUpdatedAt = now;
@@ -349,10 +360,12 @@ function renderSessionList() {
   list.innerHTML = sessions.map((s) => {
     const turns = Math.floor((s.messages || []).length / 2);
     const active = s.id === currentSessionId ? " active" : "";
-    const metaTitle = `${s.title || "未命名会话"} (${formatSessionTime(s.updatedAt)} · ${turns} 轮)`;
+    const streaming = activeStreams.has(s.id);
+    const metaTitle = `${s.title || "未命名会话"} (${formatSessionTime(s.updatedAt)} · ${turns} 轮${streaming ? " · 正在生成" : ""})`;
     return `
-      <div class="session-item${active}" data-session-id="${escapeHtml(s.id)}" role="button" tabindex="0" title="${escapeHtml(metaTitle)}">
+      <div class="session-item${active}${streaming ? " is-streaming" : ""}" data-session-id="${escapeHtml(s.id)}" role="button" tabindex="0" title="${escapeHtml(metaTitle)}">
         <div class="session-item-main">
+          ${streaming ? `<span class="session-streaming-dot" title="正在后台生成回复"></span>` : ""}
           <div class="session-title">${escapeHtml(s.title || "未命名会话")}</div>
         </div>
         <button class="session-del" type="button" data-delete-session="${escapeHtml(s.id)}" title="删除对话" aria-label="删除对话">🗑</button>
@@ -526,7 +539,6 @@ function resetEvidencePanel() {
 function loadSession(id, { closeDrawer = true } = {}) {
   const session = readSessions().find((s) => s.id === id);
   if (!session) return;
-  if (isStreaming) stopGeneration();
   clearFollowUp();
   currentSessionId = id;
   currentSessionUpdatedAt = Number(session.updatedAt || 0);
@@ -536,7 +548,21 @@ function loadSession(id, { closeDrawer = true } = {}) {
     if (msg.role === "user") appendUserBubble(msg.content, [], [], msg.quoteExcerpt || "", msg.id);
     else appendAssistantBubble(msg.content, msg.id);
   }
-  if (!chatHistory.length) showWelcome();
+  const live = activeStreams.get(id);
+  if (live) {
+    const attachedUI = createAssistantPlaceholder();
+    if (live.lastMetaHtml) attachedUI.meta.innerHTML = live.lastMetaHtml;
+    if (live.reqCtx.streamedText) {
+      attachedUI.bubble.innerHTML = injectStreamCursor(renderMarkdown(live.reqCtx.streamedText));
+    } else if (live.lastBubbleHtml) {
+      attachedUI.bubble.innerHTML = live.lastBubbleHtml;
+    }
+    live.ui = attachedUI;
+    setRunButtonStreaming(true);
+  } else {
+    setRunButtonStreaming(false);
+  }
+  if (!chatHistory.length && !live) showWelcome();
   updateMemoryCounter();
   resetDagUI();
   resetEvidencePanel();
@@ -546,13 +572,15 @@ function loadSession(id, { closeDrawer = true } = {}) {
 }
 
 function startNewSession() {
-  if (isStreaming) stopGeneration();
-  persistCurrentSession();
+  if (chatHistory.length && currentSessionId) {
+    persistCurrentSession();
+  }
   clearFollowUp();
   currentSessionId = null;
   currentSessionUpdatedAt = 0;
   chatHistory = [];
   localStorage.removeItem(ACTIVE_SESSION_KEY);
+  setRunButtonStreaming(false);
   updateMemoryCounter();
   resetDagUI();
   resetEvidencePanel();
@@ -563,7 +591,12 @@ function startNewSession() {
 
 function deleteSession(id) {
   if (!confirm("删除该历史会话？云端与所有同步设备上的该条会话将一并移除。")) return;
-  if (currentSessionId === id && isStreaming) stopGeneration();
+  const live = activeStreams.get(id);
+  if (live) {
+    live.deleted = true;
+    live.abortCtrl.abort();
+    activeStreams.delete(id);
+  }
   const sessions = readSessions().filter((s) => s.id !== id);
   writeSessions(sessions);
   deleteSessionFromCloud(id);
@@ -573,6 +606,7 @@ function deleteSession(id) {
     currentSessionUpdatedAt = 0;
     chatHistory = [];
     localStorage.removeItem(ACTIVE_SESSION_KEY);
+    setRunButtonStreaming(false);
     updateMemoryCounter();
     resetDagUI();
     resetEvidencePanel();
@@ -1054,27 +1088,28 @@ function setRunButtonStreaming(streaming) {
   elBtnRun.setAttribute("aria-label", streaming ? "停止生成" : "发送消息");
 }
 
-function stopGeneration() {
-  if (activeAbortController) {
-    activeAbortController.abort();
+function stopGeneration(sessionId = currentSessionId) {
+  if (!sessionId) return;
+  const live = activeStreams.get(sessionId);
+  if (live && live.abortCtrl) {
+    live.abortCtrl.abort();
   }
 }
 
 async function runAgentRequest({
+  sessionId,
   apiQuery,
   historyUserLabel,
   forceMode,
   attachmentIds = [],
   historySlice = null,
-  skipPushUser = false,
   quoteExcerpt = "",
   userMsgId = "",
 }) {
-  if (isStreaming) return;
-  isStreaming = true;
-  const abortCtrl = new AbortController();
-  activeAbortController = abortCtrl;
+  const targetSessionId = sessionId || currentSessionId || makeSessionId();
+  if (activeStreams.has(targetSessionId)) return;
 
+  const abortCtrl = new AbortController();
   const assistantUI = createAssistantPlaceholder();
   const payloadHistory = serializeHistoryForApi(
     historySlice !== null ? historySlice : chatHistory.slice(-12)
@@ -1082,15 +1117,26 @@ async function runAgentRequest({
   const reqCtx = {
     historyUserLabel,
     apiQuery,
-    skipPushUser,
     quoteExcerpt,
     userMsgId,
     streamedText: "",
     finalized: false,
     rafId: 0,
   };
-
-  setRunButtonStreaming(true);
+  const streamState = {
+    sessionId: targetSessionId,
+    abortCtrl,
+    reqCtx,
+    ui: assistantUI,
+    lastMetaHtml: assistantUI.meta.innerHTML,
+    lastBubbleHtml: assistantUI.bubble.innerHTML,
+    deleted: false,
+  };
+  activeStreams.set(targetSessionId, streamState);
+  if (currentSessionId === targetSessionId) {
+    setRunButtonStreaming(true);
+  }
+  renderSessionList();
 
   try {
     const resp = await apiFetch("/api/agent/stream", {
@@ -1125,7 +1171,7 @@ async function runAgentRequest({
         const line = block.trim();
         if (!line.startsWith("data:")) continue;
         const payload = JSON.parse(line.slice(5).trim());
-        handleStreamEvent(payload, reqCtx, assistantUI);
+        handleStreamEvent(payload, streamState);
       }
     }
   } catch (err) {
@@ -1133,26 +1179,30 @@ async function runAgentRequest({
       cancelAnimationFrame(reqCtx.rafId);
       reqCtx.rafId = 0;
     }
+    if (streamState.deleted) return;
     const isAborted = abortCtrl.signal.aborted || (err && err.name === "AbortError");
+    const viewing = currentSessionId === targetSessionId;
     if (isAborted) {
       if (!reqCtx.finalized) {
         const partial = reqCtx.streamedText.trim();
         if (partial) {
-          uiAppendStoppedTag(assistantUI);
-          assistantUI.bubble.innerHTML = renderMarkdown(partial);
-          finalizeAssistantReply(assistantUI, reqCtx, partial);
-        } else {
-          assistantUI.meta.innerHTML = `<span class="route-tag stopped">⏹ 已停止生成</span>`;
-          assistantUI.bubble.innerHTML = `<span class="muted-text">已取消本次生成。</span>`;
-          attachAssistantActions(assistantUI.row, {
+          if (viewing && streamState.ui) {
+            uiAppendStoppedTag(streamState.ui);
+            streamState.ui.bubble.innerHTML = renderMarkdown(partial);
+          }
+          finalizeAssistantReply(streamState, partial);
+        } else if (viewing && streamState.ui) {
+          streamState.ui.meta.innerHTML = `<span class="route-tag stopped">⏹ 已停止生成</span>`;
+          streamState.ui.bubble.innerHTML = `<span class="muted-text">已取消本次生成。</span>`;
+          attachAssistantActions(streamState.ui.row, {
             retryQuery: historyUserLabel,
             isError: true,
           });
         }
       }
-    } else {
-      assistantUI.bubble.innerHTML = `<span class="muted-text">请求异常: ${escapeHtml(err.message)}</span>`;
-      attachAssistantActions(assistantUI.row, {
+    } else if (viewing && streamState.ui) {
+      streamState.ui.bubble.innerHTML = `<span class="muted-text">请求异常: ${escapeHtml(err.message)}</span>`;
+      attachAssistantActions(streamState.ui.row, {
         retryQuery: historyUserLabel,
         isError: true,
       });
@@ -1162,14 +1212,16 @@ async function runAgentRequest({
       cancelAnimationFrame(reqCtx.rafId);
       reqCtx.rafId = 0;
     }
-    if (activeAbortController === abortCtrl) {
-      activeAbortController = null;
+    if (activeStreams.get(targetSessionId) === streamState) {
+      activeStreams.delete(targetSessionId);
     }
-    isStreaming = false;
-    setRunButtonStreaming(false);
-    if (isChatNearBottom()) {
-      elChatStream.scrollTop = elChatStream.scrollHeight;
+    if (currentSessionId === targetSessionId) {
+      setRunButtonStreaming(false);
+      if (isChatNearBottom()) {
+        elChatStream.scrollTop = elChatStream.scrollHeight;
+      }
     }
+    renderSessionList();
   }
 }
 
@@ -1184,7 +1236,7 @@ function uiAppendStoppedTag(ui) {
 }
 
 async function sendMessage() {
-  if (isStreaming) return;
+  if (isCurrentSessionStreaming()) return;
   const query = elQueryInput.value.trim();
   if (pendingAttachments.some((a) => a.uploading)) {
     alert("附件还在上传中，请稍等");
@@ -1214,6 +1266,7 @@ async function sendMessage() {
   if (!isPhoneViewport() && forceMode === "research" && currentAgentMode !== "research") {
     setWorkspaceMode("research");
   }
+  const priorHistory = chatHistory.slice(-12);
   const userMsgId = makeMsgId();
   appendUserBubble(
     query,
@@ -1222,82 +1275,120 @@ async function sendMessage() {
     quoteExcerpt,
     userMsgId
   );
+  // 发送问题后立即落盘到当前会话，确保中途切换或新建对话窗口时绝不丢失历史记录
+  if (!currentSessionId) {
+    currentSessionId = makeSessionId();
+  }
+  chatHistory.push({
+    id: userMsgId,
+    role: "user",
+    content: historyUserLabel,
+    ...(quoteExcerpt ? { quoteExcerpt } : {}),
+  });
+  persistCurrentSession();
+
   pendingAttachments = [];
   renderAttachBar();
 
   await runAgentRequest({
+    sessionId: currentSessionId,
     apiQuery,
     historyUserLabel,
     forceMode,
     attachmentIds,
+    historySlice: priorHistory,
     quoteExcerpt,
     userMsgId,
   });
 }
 
-function finalizeAssistantReply(ui, reqCtx, replyMarkdown) {
-  if (reqCtx.finalized) return;
+function finalizeAssistantReply(streamState, replyMarkdown) {
+  const { reqCtx, sessionId } = streamState;
+  if (reqCtx.finalized || streamState.deleted) return;
   reqCtx.finalized = true;
   if (reqCtx.rafId) {
     cancelAnimationFrame(reqCtx.rafId);
     reqCtx.rafId = 0;
   }
   const assistantMsgId = makeMsgId();
-  if (!reqCtx.skipPushUser) {
-    chatHistory.push({
-      id: reqCtx.userMsgId || makeMsgId(),
-      role: "user",
-      content: reqCtx.historyUserLabel,
-      ...(reqCtx.quoteExcerpt ? { quoteExcerpt: reqCtx.quoteExcerpt } : {}),
-    });
-  }
-  chatHistory.push({
+  const assistantMsg = {
     id: assistantMsgId,
     role: "assistant",
     content: replyMarkdown,
-  });
-  attachAssistantActions(ui.row, {
-    msgId: assistantMsgId,
-    content: replyMarkdown,
-    retryQuery: reqCtx.historyUserLabel,
-    isError: false,
-  });
-  updateMemoryCounter();
-  persistCurrentSession();
+  };
+
+  if (currentSessionId === sessionId) {
+    chatHistory.push(assistantMsg);
+    if (streamState.ui && streamState.ui.row) {
+      attachAssistantActions(streamState.ui.row, {
+        msgId: assistantMsgId,
+        content: replyMarkdown,
+        retryQuery: reqCtx.historyUserLabel,
+        isError: false,
+      });
+    }
+    updateMemoryCounter();
+    persistCurrentSession();
+    return;
+  }
+
+  // 用户已切到其他对话或新建窗口：将后台生成的完整回复静默写入原会话并同步云端
+  const sessions = [...readSessions()];
+  const idx = sessions.findIndex((s) => s.id === sessionId);
+  const now = Date.now();
+  if (idx >= 0) {
+    const existing = sessions[idx];
+    const nextMsgs = Array.isArray(existing.messages) ? [...existing.messages, assistantMsg] : [assistantMsg];
+    const updated = { ...existing, updatedAt: now, messages: nextMsgs };
+    sessions[idx] = updated;
+    sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    writeSessions(sessions.slice(0, MAX_SESSIONS));
+    renderSessionList();
+    saveSessionToCloud(updated);
+  }
 }
 
-function scheduleStreamRender(reqCtx, ui) {
-  if (reqCtx.rafId || reqCtx.finalized) return;
+function scheduleStreamRender(streamState) {
+  const { reqCtx, sessionId } = streamState;
+  if (reqCtx.rafId || reqCtx.finalized || currentSessionId !== sessionId) return;
   reqCtx.rafId = requestAnimationFrame(() => {
     reqCtx.rafId = 0;
-    if (reqCtx.finalized) return;
+    if (reqCtx.finalized || currentSessionId !== sessionId || !streamState.ui) return;
     const stickBottom = isChatNearBottom();
-    ui.bubble.innerHTML = injectStreamCursor(renderMarkdown(reqCtx.streamedText));
+    streamState.ui.bubble.innerHTML = injectStreamCursor(renderMarkdown(reqCtx.streamedText));
     if (stickBottom) {
       elChatStream.scrollTop = elChatStream.scrollHeight;
     }
   });
 }
 
-function handleStreamEvent(ev, reqCtx, ui) {
+function handleStreamEvent(ev, streamState) {
+  const { reqCtx, sessionId } = streamState;
+  const viewing = currentSessionId === sessionId;
+  const ui = viewing ? streamState.ui : null;
+
   if (ev.type === "route_decision") {
-    elGraphStatusText.textContent = ev.reason;
     const webBadge = ev.web_search ? `<span class="route-tag web">🌐 联网</span>` : "";
     if (ev.route === "chat") {
-      ui.meta.innerHTML = `<span class="route-tag chat">💬 对话模式</span>${webBadge}<span class="muted-text">${escapeHtml(ev.reason)}</span>`;
+      streamState.lastMetaHtml = `<span class="route-tag chat">💬 对话模式</span>${webBadge}<span class="muted-text">${escapeHtml(ev.reason)}</span>`;
       if (!reqCtx.streamedText) {
-        ui.bubble.innerHTML = `<span class="muted-text">${ev.web_search ? "正在联网检索并生成回复…" : "正在生成回复…"}</span>`;
+        streamState.lastBubbleHtml = `<span class="muted-text">${ev.web_search ? "正在联网检索并生成回复…" : "正在生成回复…"}</span>`;
       }
     } else {
-      ui.meta.innerHTML = `<span class="route-tag research">🔬 检索资料</span>${webBadge}<span class="muted-text">${escapeHtml(ev.reason)}</span>`;
+      streamState.lastMetaHtml = `<span class="route-tag research">🔬 检索资料</span>${webBadge}<span class="muted-text">${escapeHtml(ev.reason)}</span>`;
       if (!reqCtx.streamedText) {
-        ui.bubble.innerHTML = `<span class="muted-text">${ev.web_search ? "正在启动状态机联合检索知识库与实时互联网…" : "正在启动四节点状态机检索知识库…"}</span>`;
+        streamState.lastBubbleHtml = `<span class="muted-text">${ev.web_search ? "正在启动状态机联合检索知识库与实时互联网…" : "正在启动四节点状态机检索知识库…"}</span>`;
       }
+    }
+    if (viewing && ui) {
+      elGraphStatusText.textContent = ev.reason;
+      ui.meta.innerHTML = streamState.lastMetaHtml;
+      if (!reqCtx.streamedText) ui.bubble.innerHTML = streamState.lastBubbleHtml;
     }
   } else if (ev.type === "token_delta") {
     if (ev.delta) {
       reqCtx.streamedText += ev.delta;
-      scheduleStreamRender(reqCtx, ui);
+      if (viewing) scheduleStreamRender(streamState);
     }
   } else if (ev.type === "chat_reply") {
     const finalMd = ev.reply_markdown || reqCtx.streamedText;
@@ -1306,38 +1397,46 @@ function handleStreamEvent(ev, reqCtx, ui) {
       .join("");
     const webBadge = ev.web_search ? `<span class="route-tag web">🌐 联网开启</span>` : "";
     const routeLabel = ev.route === "vision" ? "👁 多模态视觉理解" : "💬 对话模式";
-    ui.meta.innerHTML = `<span class="route-tag chat">${routeLabel}</span>${webBadge}${toolsHtml}`;
-    ui.bubble.innerHTML = renderMarkdown(finalMd);
-    finalizeAssistantReply(ui, reqCtx, finalMd);
-  } else if (ev.type === "node_start") {
-    const nodeEl = document.getElementById(`node-${ev.node}`);
-    if (nodeEl) {
-      nodeEl.classList.remove("done");
-      nodeEl.classList.add("running");
+    streamState.lastMetaHtml = `<span class="route-tag chat">${routeLabel}</span>${webBadge}${toolsHtml}`;
+    if (viewing && ui) {
+      ui.meta.innerHTML = streamState.lastMetaHtml;
+      ui.bubble.innerHTML = renderMarkdown(finalMd);
     }
-    elGraphStatusText.textContent = `Step ${ev.step_index} · ${ev.node}`;
+    finalizeAssistantReply(streamState, finalMd);
+  } else if (ev.type === "node_start") {
     if (!reqCtx.streamedText) {
-      ui.bubble.innerHTML = `<span class="muted-text">状态机运行中 -> 当前节点: <strong>${escapeHtml(ev.node.toUpperCase())}</strong> ...</span>`;
+      streamState.lastBubbleHtml = `<span class="muted-text">状态机运行中 -> 当前节点: <strong>${escapeHtml(ev.node.toUpperCase())}</strong> ...</span>`;
+    }
+    if (viewing && ui) {
+      const nodeEl = document.getElementById(`node-${ev.node}`);
+      if (nodeEl) {
+        nodeEl.classList.remove("done");
+        nodeEl.classList.add("running");
+      }
+      elGraphStatusText.textContent = `Step ${ev.step_index} · ${ev.node}`;
+      if (!reqCtx.streamedText) ui.bubble.innerHTML = streamState.lastBubbleHtml;
     }
   } else if (ev.type === "node_end") {
-    const nodeEl = document.getElementById(`node-${ev.node}`);
-    if (nodeEl) {
-      nodeEl.classList.remove("running");
-      nodeEl.classList.add("done");
-    }
-    const timeEl = document.getElementById(`time-${ev.node}`);
-    if (timeEl) timeEl.textContent = `${ev.duration_ms}ms`;
-
-    if (ev.sub_queries && ev.sub_queries.length) {
-      elSubQueryBox.classList.remove("hidden");
-      let html = `<strong>Planner 子问题拆解：</strong> ${ev.sub_queries.map((q) => `<code>${escapeHtml(q)}</code>`).join(" · ")}`;
-      if (ev.critic_notes && ev.critic_notes.length) {
-        html += `<br/><strong>Critic 自省记录：</strong> ${escapeHtml(ev.critic_notes[ev.critic_notes.length - 1])}`;
+    if (viewing) {
+      const nodeEl = document.getElementById(`node-${ev.node}`);
+      if (nodeEl) {
+        nodeEl.classList.remove("running");
+        nodeEl.classList.add("done");
       }
-      elSubQueryBox.innerHTML = html;
-    }
-    if (ev.text_evidences || ev.image_evidences) {
-      renderEvidences(ev.text_evidences || [], ev.image_evidences || []);
+      const timeEl = document.getElementById(`time-${ev.node}`);
+      if (timeEl) timeEl.textContent = `${ev.duration_ms}ms`;
+
+      if (ev.sub_queries && ev.sub_queries.length) {
+        elSubQueryBox.classList.remove("hidden");
+        let html = `<strong>Planner 子问题拆解：</strong> ${ev.sub_queries.map((q) => `<code>${escapeHtml(q)}</code>`).join(" · ")}`;
+        if (ev.critic_notes && ev.critic_notes.length) {
+          html += `<br/><strong>Critic 自省记录：</strong> ${escapeHtml(ev.critic_notes[ev.critic_notes.length - 1])}`;
+        }
+        elSubQueryBox.innerHTML = html;
+      }
+      if (ev.text_evidences || ev.image_evidences) {
+        renderEvidences(ev.text_evidences || [], ev.image_evidences || []);
+      }
     }
   } else if (ev.type === "final_report") {
     const finalMd = ev.report_markdown || reqCtx.streamedText;
@@ -1345,28 +1444,33 @@ function handleStreamEvent(ev, reqCtx, ui) {
     const hCount = (ev.hallucinated_citations || []).length;
     const styleNames = { concise: "精简模式", audit: "审计模式", full: "全量模式" };
     const webBadge = ev.web_search ? `<span class="route-tag web">🌐 含实时联网</span>` : "";
-    elGraphStatusText.textContent = "研究完成 · 引用已校验";
-    ui.meta.innerHTML = `
+    streamState.lastMetaHtml = `
       <span class="route-tag research">🔬 深度研究 · ${styleNames[currentReportStyle] || "精简模式"}</span>
       ${webBadge}
       <span class="v-badge v-ok">已核验真实引用 ${vCount} 处</span>
       <span class="v-badge ${hCount > 0 ? "v-warn" : "v-ok"}">拦截幻觉引用 ${hCount} 处</span>
     `;
-    ui.bubble.innerHTML = renderMarkdown(finalMd);
-    renderEvidences(ev.text_evidences || [], ev.image_evidences || []);
-    finalizeAssistantReply(ui, reqCtx, finalMd);
+    if (viewing && ui) {
+      elGraphStatusText.textContent = "研究完成 · 引用已校验";
+      ui.meta.innerHTML = streamState.lastMetaHtml;
+      ui.bubble.innerHTML = renderMarkdown(finalMd);
+      renderEvidences(ev.text_evidences || [], ev.image_evidences || []);
+    }
+    finalizeAssistantReply(streamState, finalMd);
   } else if (ev.type === "error") {
     reqCtx.finalized = true;
-    ui.bubble.innerHTML = `<span class="muted-text">服务端报错：${escapeHtml(ev.message)}</span>`;
-    attachAssistantActions(ui.row, {
-      retryQuery: reqCtx.historyUserLabel,
-      isError: true,
-    });
+    if (viewing && ui) {
+      ui.bubble.innerHTML = `<span class="muted-text">服务端报错：${escapeHtml(ev.message)}</span>`;
+      attachAssistantActions(ui.row, {
+        retryQuery: reqCtx.historyUserLabel,
+        isError: true,
+      });
+    }
   }
 }
 
 function deleteAssistantReply(row) {
-  if (!row || isStreaming) return;
+  if (!row || isCurrentSessionStreaming()) return;
   const msgId = row.dataset.msgId || "";
   if (activeFollowUp && msgId && activeFollowUp.msgId === msgId) {
     clearFollowUp();
@@ -1388,7 +1492,7 @@ function deleteAssistantReply(row) {
 }
 
 async function regenerateAssistantReply(row) {
-  if (!row || isStreaming) return;
+  if (!row || isCurrentSessionStreaming()) return;
   const msgId = row.dataset.msgId || "";
   const isError = row.dataset.isError === "1";
 
@@ -1397,12 +1501,22 @@ async function regenerateAssistantReply(row) {
     if (!retryQuery) return;
     row.remove();
     resetDagUI();
+    const hasPendingUser = chatHistory.length > 0 && chatHistory[chatHistory.length - 1].role === "user";
+    let priorHistory;
+    if (hasPendingUser) {
+      priorHistory = chatHistory.slice(0, -1).slice(-12);
+    } else {
+      priorHistory = chatHistory.slice(-12);
+      if (!currentSessionId) currentSessionId = makeSessionId();
+      chatHistory.push({ id: makeMsgId(), role: "user", content: retryQuery });
+      persistCurrentSession();
+    }
     await runAgentRequest({
+      sessionId: currentSessionId,
       apiQuery: retryQuery,
       historyUserLabel: retryQuery,
       forceMode: currentAgentMode,
-      historySlice: chatHistory.slice(-12),
-      skipPushUser: false,
+      historySlice: priorHistory,
     });
     return;
   }
@@ -1433,22 +1547,26 @@ async function regenerateAssistantReply(row) {
     persistCurrentSession();
     resetDagUI();
     await runAgentRequest({
+      sessionId: currentSessionId,
       apiQuery: targetQuery,
       historyUserLabel: targetQuery,
       forceMode: currentAgentMode,
       historySlice: priorHistory,
-      skipPushUser: true,
     });
   } else {
     resetDagUI();
+    const priorHistory = chatHistory.slice(-12);
     const newUserId = makeMsgId();
     appendUserBubble(targetQuery, [], [], "", newUserId);
+    if (!currentSessionId) currentSessionId = makeSessionId();
+    chatHistory.push({ id: newUserId, role: "user", content: targetQuery });
+    persistCurrentSession();
     await runAgentRequest({
+      sessionId: currentSessionId,
       apiQuery: targetQuery,
       historyUserLabel: targetQuery,
       forceMode: currentAgentMode,
-      historySlice: chatHistory.slice(-12),
-      skipPushUser: false,
+      historySlice: priorHistory,
       userMsgId: newUserId,
     });
   }
@@ -1506,7 +1624,7 @@ if (elFollowUpBar) {
       return;
     }
     const chip = e.target.closest("[data-followup-quick]");
-    if (chip && !isStreaming) {
+    if (chip && !isCurrentSessionStreaming()) {
       const promptText = chip.getAttribute("data-followup-quick") || "";
       if (promptText && elQueryInput) {
         elQueryInput.value = promptText;
@@ -1672,7 +1790,7 @@ document.addEventListener("click", (e) => {
 
 elQueryInput.addEventListener("input", autoResizeTextarea);
 elBtnRun.addEventListener("click", () => {
-  if (isStreaming) {
+  if (isCurrentSessionStreaming()) {
     stopGeneration();
   } else {
     sendMessage();
@@ -1681,13 +1799,13 @@ elBtnRun.addEventListener("click", () => {
 elQueryInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
-    if (!isStreaming) sendMessage();
+    if (!isCurrentSessionStreaming()) sendMessage();
   }
 });
 
 // 跨标签页 / 手机切回电脑标签页时自动拉取最新云端会话列表
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && cloudSyncReady && !isStreaming) {
+  if (document.visibilityState === "visible" && cloudSyncReady && !hasAnyActiveStream()) {
     syncCloudSessions({ reloadActive: true });
   }
 });
@@ -2332,7 +2450,7 @@ document.addEventListener("keydown", (e) => {
     if (!closedModal) {
       if (activeFollowUp) {
         clearFollowUp();
-      } else if (isStreaming) {
+      } else if (isCurrentSessionStreaming()) {
         stopGeneration();
       }
     }
