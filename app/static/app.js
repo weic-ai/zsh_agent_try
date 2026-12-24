@@ -111,10 +111,15 @@ function syncFolderSelectors(folders) {
   }
 }
 
+function isPhoneViewport() {
+  return window.innerWidth <= 720;
+}
+
 function setWorkspaceMode(mode, persist = true) {
-  const next = mode === "research" ? "research" : "chat";
+  const phone = isPhoneViewport();
+  const next = phone ? "chat" : (mode === "research" ? "research" : "chat");
   currentAgentMode = next;
-  if (persist) localStorage.setItem("lumina-workspace-mode", next);
+  if (persist && !phone) localStorage.setItem("lumina-workspace-mode", next);
   if (elWorkspace) {
     elWorkspace.classList.toggle("mode-chat", next === "chat");
     elWorkspace.classList.toggle("mode-research", next === "research");
@@ -135,6 +140,15 @@ function setWorkspaceMode(mode, persist = true) {
     btn.setAttribute("aria-pressed", active ? "true" : "false");
   });
 }
+
+window.addEventListener("resize", () => {
+  if (isPhoneViewport() && currentAgentMode !== "chat") {
+    setWorkspaceMode("chat", false);
+  } else if (!isPhoneViewport()) {
+    const saved = localStorage.getItem("lumina-workspace-mode") === "research" ? "research" : "chat";
+    if (saved !== currentAgentMode) setWorkspaceMode(saved, false);
+  }
+});
 
 function syncEmptyState() {
   if (!elWorkspace || !elChatStream) return;
@@ -986,8 +1000,8 @@ async function sendMessage() {
     ? `【针对上文回复的追问】\n参考回复片段：\n${followUpSnap.fullText.slice(0, 650)}\n\n用户追问：${query || historyUserLabel}`
     : query;
 
-  const forceMode = docAtts.length ? "research" : currentAgentMode;
-  if (forceMode === "research" && currentAgentMode !== "research") {
+  const forceMode = isPhoneViewport() ? "chat" : (docAtts.length ? "research" : currentAgentMode);
+  if (!isPhoneViewport() && forceMode === "research" && currentAgentMode !== "research") {
     setWorkspaceMode("research");
   }
   const userMsgId = makeMsgId();

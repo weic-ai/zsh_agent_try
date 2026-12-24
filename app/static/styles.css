@@ -2358,35 +2358,42 @@ input:focus,
     display: none;
   }
 
-  /* Full-height native mobile app layout in chat mode */
-  .workspace {
+  /* Phone: chat-only minimal full-height layout (hide research UI) */
+  #agentModePills,
+  #graphCard,
+  #evidencePanel,
+  #researchControls {
+    display: none !important;
+  }
+
+  .workspace,
+  .workspace.mode-chat,
+  .workspace.mode-research {
     flex: 1 1 0;
     min-height: 0;
-    padding: 8px 12px max(10px, env(safe-area-inset-bottom));
+    padding: 8px 12px max(12px, env(safe-area-inset-bottom));
     gap: 10px;
-  }
-
-  .workspace.mode-chat {
     overflow: hidden;
+    grid-template-columns: minmax(0, 1fr);
   }
 
-  .workspace.mode-chat .main-col {
+  .workspace .main-col,
+  .workspace.mode-chat .main-col,
+  .workspace.mode-research .main-col {
     height: 100%;
     min-height: 0;
   }
 
-  .workspace.mode-research {
-    overflow-y: auto;
-    -webkit-overflow-scrolling: touch;
-  }
-
-  .workspace.mode-research .main-col {
-    height: auto;
+  .workspace .chat-stage,
+  .workspace.mode-research .chat-stage {
+    flex: 1 1 0;
     min-height: 0;
   }
 
-  .workspace.is-empty .chat-stage {
-    padding-bottom: 4vh;
+  .workspace.is-empty .chat-stage,
+  .workspace.mode-research.is-empty .chat-stage {
+    justify-content: center;
+    padding-bottom: 6vh;
   }
 
   .workspace.is-empty .hero-header {
