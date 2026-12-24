@@ -72,6 +72,7 @@ class AgentStreamRequest(BaseModel):
     retrieval_mode: str = Field(default="hybrid", pattern="^(hybrid|bm25|vector)$")
     report_style: str = Field(default="concise", pattern="^(concise|audit|full)$")
     folder: str = Field(default="", max_length=60, description="可选：仅在指定文件夹内检索")
+    web_search: bool = Field(default=False, description="是否开启互联网实时搜索增强")
     max_iterations: int = Field(default=2, ge=1, le=4)
     history: list[ChatTurnItem] = Field(default_factory=list)
     attachments: list[str] = Field(default_factory=list, max_length=6, description="已上传附件的 file_id 列表")
@@ -1551,8 +1552,10 @@ async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
             if route == "research" and target_folder:
                 tag = "已选定" if explicit_folder else "已自动识别并锁定"
                 route_reason = f"{route_reason} · {tag}文件夹「{target_folder}」"
+            if req.web_search:
+                route_reason = f"{route_reason} · 🌐 联网已开启"
 
-            yield f"data: {json.dumps({'type': 'route_decision', 'route': route, 'reason': route_reason}, ensure_ascii=False)}\n\n"
+            yield f"data: {json.dumps({'type': 'route_decision', 'route': route, 'reason': route_reason, 'web_search': req.web_search}, ensure_ascii=False)}\n\n"
 
             if route == "chat":
                 hist_dicts = [{"role": h.role, "content": h.content} for h in req.history]
@@ -1562,6 +1565,7 @@ async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
                         user_message=effective_query,
                         history=hist_dicts,
                         report_style=req.report_style,
+                        enable_web_search=req.web_search,
                         on_token=push_token,
                         tracer=tracer,
                     ),
@@ -1573,6 +1577,7 @@ async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
                 done_chat = {
                     "type": "chat_reply",
                     "route": "chat",
+                    "web_search": req.web_search,
                     "route_reason": route_reason,
                     "reply_markdown": chat_res["reply"],
                     "used_tools": chat_res["used_tools"],
@@ -1591,6 +1596,7 @@ async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
                     retrieval_mode=req.retrieval_mode,
                     report_style=req.report_style,
                     folder=target_folder,
+                    enable_web_search=req.web_search,
                     on_token=push_token,
                     tracer=tracer,
                 ):
@@ -1622,6 +1628,7 @@ async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
                 done_payload = {
                     "type": "final_report",
                     "route": "research",
+                    "web_search": req.web_search,
                     "route_reason": route_reason,
                     "report_markdown": final_state.report_markdown,
                     "verified_citations": final_state.verified_citations,

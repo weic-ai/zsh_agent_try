@@ -2,6 +2,7 @@ const NODES = ["planner", "executor", "critic", "reporter"];
 
 let currentAgentMode = localStorage.getItem("lumina-workspace-mode") === "research" ? "research" : "chat";
 let currentReportStyle = localStorage.getItem("lumina-report-style") || localStorage.getItem("deepsight-report-style") || "concise";
+let webSearchEnabled = localStorage.getItem("lumina-web-search") === "1";
 let chatHistory = []; // [{ id, role: "user"|"assistant", content: "...", quoteExcerpt?: "..." }]
 let currentSessionId = null;
 let allowKeyUpdate = true;
@@ -62,6 +63,7 @@ const elImgCountBadge = document.getElementById("imgCountBadge");
 const elComposerModelText = document.getElementById("composerModelText");
 const elBtnComposerModel = document.getElementById("btnComposerModel");
 const elBtnComposerKb = document.getElementById("btnComposerKb");
+const elBtnWebSearch = document.getElementById("btnWebSearch");
 const elAppShell = document.getElementById("appShell");
 const elSessionOverlay = document.getElementById("sessionOverlay");
 const elSidebarFolderList = document.getElementById("sidebarFolderList");
@@ -362,7 +364,8 @@ function stripMarkdownForExcerpt(md, maxLen = 58) {
   const plain = String(md || "")
     .replace(/```[\s\S]*?```/g, " [代码] ")
     .replace(/!\[[^\]]*\]\([^)]*\)/g, " [图片] ")
-    .replace(/\[((?:DOC|IMG|USR)-[A-Za-z0-9_#-]+)\]/g, "")
+    .replace(/\[([^\]]+)\]\(https?:\/\/[^)\s]+\)/g, "$1")
+    .replace(/\[((?:DOC|IMG|USR|WEB)-[A-Za-z0-9_#-]+)\]/g, "")
     .replace(/[#>*_`~|]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
@@ -622,17 +625,26 @@ function escapeHtml(str) {
 
 function formatInline(text) {
   let s = escapeHtml(text);
+  const codeSlots = [];
+  s = s.replace(/`([^`]+)`/g, (_, code) => {
+    const token = `\u0000CODE${codeSlots.length}\u0000`;
+    codeSlots.push(`<code>${code}</code>`);
+    return token;
+  });
   // 支持报告内直接渲染 ![标题](/uploads/xxx.png) 图片陈列
   s = s.replace(/!\[([^\]]*)\]\(((?:\/uploads\/|\/assets\/)[A-Za-z0-9_./-]+)\)/g, (_, alt, url) => {
     return `<img class="inline-report-img" src="${url}" alt="${alt}" />`;
   });
-  s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+  // 安全渲染外部网页链接 [标题](https://...)（严格仅允许 http/https 协议）
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)<]+)\)/g, (_, label, href) => {
+    return `<a class="md-link" href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+  });
   s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   s = s.replace(/~~([^~]+)~~/g, "<del>$1</del>");
-  s = s.replace(/\[((?:DOC|IMG|USR)-[A-Za-z0-9_#-]+)\]/g, (_, cid) => {
-    return `<span class="cite-pill" data-cid="${cid}" title="点击定位右侧证据卡片">[${cid}]</span>`;
+  s = s.replace(/\[((?:DOC|IMG|USR|WEB)-[A-Za-z0-9_#-]+)\]/g, (_, cid) => {
+    return `<span class="cite-pill" data-cid="${cid}" title="点击查看关联证据">[${cid}]</span>`;
   });
-  return s;
+  return s.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeSlots[Number(idx)] || "");
 }
 
 function renderMarkdown(md) {
@@ -812,19 +824,28 @@ function renderEvidences(textEvs, imgEvs) {
   if (!textEvs.length) {
     elTextEvidenceList.innerHTML = `<div class="empty-small">暂无召回文档片段</div>`;
   } else {
-    elTextEvidenceList.innerHTML = textEvs.map((ev) => `
-      <div class="ev-card" id="ev-${escapeHtml(ev.chunk_id)}">
+    elTextEvidenceList.innerHTML = textEvs.map((ev) => {
+      const isWeb = ev.category === "web" || String(ev.chunk_id || "").startsWith("WEB-");
+      const safeUrl = /^https?:\/\//i.test(String(ev.url || "")) ? String(ev.url) : "";
+      const pillsHtml = isWeb
+        ? `<span class="r-pill r-web">🌐 联网来源</span>`
+        : `<span class="r-pill r-rrf">RRF ${Number(ev.score).toFixed(5)}</span>
+           <span class="r-pill">BM25 #${ev.bm25_rank ?? "-"}</span>
+           <span class="r-pill">Vec #${ev.vector_rank ?? "-"}</span>`;
+      const webLinkHtml = safeUrl
+        ? `<a class="ev-web-link" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">打开来源网页 ↗</a>`
+        : "";
+      return `
+      <div class="ev-card" id="ev-${escapeHtml(ev.chunk_id)}"${safeUrl ? ` data-ev-url="${escapeHtml(safeUrl)}"` : ""}>
         <div class="ev-top">
           <span class="ev-id">[${escapeHtml(ev.chunk_id)}]</span>
-          <div class="rank-pills">
-            <span class="r-pill r-rrf">RRF ${Number(ev.score).toFixed(5)}</span>
-            <span class="r-pill">BM25 #${ev.bm25_rank ?? "-"}</span>
-            <span class="r-pill">Vec #${ev.vector_rank ?? "-"}</span>
-          </div>
+          <div class="rank-pills">${pillsHtml}</div>
         </div>
         <div class="ev-content">${escapeHtml(ev.content)}</div>
+        ${webLinkHtml}
       </div>
-    `).join("");
+    `;
+    }).join("");
   }
 }
 
@@ -1082,6 +1103,7 @@ async function runAgentRequest({
         retrieval_mode: "hybrid",
         report_style: currentReportStyle,
         folder: elResearchFolderSelect ? elResearchFolderSelect.value : "",
+        web_search: webSearchEnabled,
         max_iterations: 2,
         history: payloadHistory,
         attachments: attachmentIds,
@@ -1260,15 +1282,16 @@ function scheduleStreamRender(reqCtx, ui) {
 function handleStreamEvent(ev, reqCtx, ui) {
   if (ev.type === "route_decision") {
     elGraphStatusText.textContent = ev.reason;
+    const webBadge = ev.web_search ? `<span class="route-tag web">🌐 联网</span>` : "";
     if (ev.route === "chat") {
-      ui.meta.innerHTML = `<span class="route-tag chat">💬 对话模式</span><span class="muted-text">${escapeHtml(ev.reason)}</span>`;
+      ui.meta.innerHTML = `<span class="route-tag chat">💬 对话模式</span>${webBadge}<span class="muted-text">${escapeHtml(ev.reason)}</span>`;
       if (!reqCtx.streamedText) {
-        ui.bubble.innerHTML = `<span class="muted-text">正在生成回复…</span>`;
+        ui.bubble.innerHTML = `<span class="muted-text">${ev.web_search ? "正在联网检索并生成回复…" : "正在生成回复…"}</span>`;
       }
     } else {
-      ui.meta.innerHTML = `<span class="route-tag research">🔬 检索资料</span><span class="muted-text">${escapeHtml(ev.reason)}</span>`;
+      ui.meta.innerHTML = `<span class="route-tag research">🔬 检索资料</span>${webBadge}<span class="muted-text">${escapeHtml(ev.reason)}</span>`;
       if (!reqCtx.streamedText) {
-        ui.bubble.innerHTML = `<span class="muted-text">正在启动四节点状态机检索知识库…</span>`;
+        ui.bubble.innerHTML = `<span class="muted-text">${ev.web_search ? "正在启动状态机联合检索知识库与实时互联网…" : "正在启动四节点状态机检索知识库…"}</span>`;
       }
     }
   } else if (ev.type === "token_delta") {
@@ -1281,8 +1304,9 @@ function handleStreamEvent(ev, reqCtx, ui) {
     const toolsHtml = (ev.used_tools || [])
       .map((t) => `<span class="tool-call-badge">🛠 已调用工具: ${escapeHtml(t.name)}</span>`)
       .join("");
+    const webBadge = ev.web_search ? `<span class="route-tag web">🌐 联网开启</span>` : "";
     const routeLabel = ev.route === "vision" ? "👁 多模态视觉理解" : "💬 对话模式";
-    ui.meta.innerHTML = `<span class="route-tag chat">${routeLabel}</span>${toolsHtml}`;
+    ui.meta.innerHTML = `<span class="route-tag chat">${routeLabel}</span>${webBadge}${toolsHtml}`;
     ui.bubble.innerHTML = renderMarkdown(finalMd);
     finalizeAssistantReply(ui, reqCtx, finalMd);
   } else if (ev.type === "node_start") {
@@ -1320,9 +1344,11 @@ function handleStreamEvent(ev, reqCtx, ui) {
     const vCount = (ev.verified_citations || []).length;
     const hCount = (ev.hallucinated_citations || []).length;
     const styleNames = { concise: "精简模式", audit: "审计模式", full: "全量模式" };
+    const webBadge = ev.web_search ? `<span class="route-tag web">🌐 含实时联网</span>` : "";
     elGraphStatusText.textContent = "研究完成 · 引用已校验";
     ui.meta.innerHTML = `
       <span class="route-tag research">🔬 深度研究 · ${styleNames[currentReportStyle] || "精简模式"}</span>
+      ${webBadge}
       <span class="v-badge v-ok">已核验真实引用 ${vCount} 处</span>
       <span class="v-badge ${hCount > 0 ? "v-warn" : "v-ok"}">拦截幻觉引用 ${hCount} 处</span>
     `;
@@ -1519,7 +1545,21 @@ document.querySelectorAll("#reportStylePills .mode-pill").forEach((btn) => {
   });
 });
 
-// 输入框内快捷按钮：知识库 & 模型设置
+// 输入框内快捷按钮：知识库、联网搜索开关 & 模型设置
+function syncWebSearchButton() {
+  if (!elBtnWebSearch) return;
+  elBtnWebSearch.classList.toggle("active", webSearchEnabled);
+  elBtnWebSearch.setAttribute("aria-pressed", webSearchEnabled ? "true" : "false");
+}
+syncWebSearchButton();
+
+if (elBtnWebSearch) {
+  elBtnWebSearch.addEventListener("click", () => {
+    webSearchEnabled = !webSearchEnabled;
+    localStorage.setItem("lumina-web-search", webSearchEnabled ? "1" : "0");
+    syncWebSearchButton();
+  });
+}
 if (elBtnComposerKb) {
   elBtnComposerKb.addEventListener("click", () => {
     document.getElementById("ingestModal").classList.remove("hidden");
@@ -1601,13 +1641,20 @@ elSessionListBox.addEventListener("keydown", (e) => {
   }
 });
 
-// 点击报告角标自动切到「检索资料」模式并高亮右侧证据卡片
+// 点击报告角标自动切到「检索资料」模式并高亮右侧证据卡片（手机端点击联网角标直接打开来源网页）
 document.addEventListener("click", (e) => {
   const pill = e.target.closest(".cite-pill");
   if (pill) {
     const cid = pill.getAttribute("data-cid");
-    setWorkspaceMode("research");
     const target = document.getElementById(`ev-${cid}`);
+    if (isPhoneViewport()) {
+      const evUrl = target ? target.getAttribute("data-ev-url") : "";
+      if (evUrl && /^https?:\/\//i.test(evUrl)) {
+        window.open(evUrl, "_blank", "noopener,noreferrer");
+      }
+      return;
+    }
+    setWorkspaceMode("research");
     if (target) {
       target.scrollIntoView({ behavior: "smooth", block: "center" });
       target.classList.remove("flash-highlight");

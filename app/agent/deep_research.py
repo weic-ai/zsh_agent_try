@@ -22,8 +22,9 @@ from app.agent.state_graph import END, GraphStepEvent, StateGraph
 from app.core.llm_client import AsyncLLMClient, _emit_token
 from app.core.trace import TraceCollector
 from app.rag.hybrid_retriever import HybridMultimodalRetriever
+from app.tools.web_tools import web_search_async
 
-_CITATION_RE = re.compile(r"\[((?:DOC|IMG|USR)-[A-Za-z0-9_#-]+)\]")
+_CITATION_RE = re.compile(r"\[((?:DOC|IMG|USR|WEB)-[A-Za-z0-9_#-]+)\]")
 
 
 @dataclass
@@ -34,6 +35,7 @@ class ResearchState:
     retrieval_mode: str = "hybrid"  # "hybrid" | "bm25" | "vector"
     report_style: str = "concise"  # "concise"(精简) | "audit"(审计) | "full"(全量)
     folder: str | None = None
+    enable_web_search: bool = False
     max_iterations: int = 2
     sub_queries: list[str] = field(default_factory=list)
     pending_queries: list[str] = field(default_factory=list)
@@ -158,9 +160,18 @@ class DeepResearchAgent:
             tracer=tracer,
         )
 
-        results = await asyncio.gather(*text_tasks, img_task)
-        text_batches = results[:-1]
-        img_hits = results[-1]
+        run_web = bool(state.enable_web_search and state.iteration == 1)
+        if run_web:
+            web_task = web_search_async(query=state.query, max_results=4, llm_client=self.llm)
+            results = await asyncio.gather(*text_tasks, img_task, web_task)
+            text_batches = results[:-2]
+            img_hits = results[-2]
+            web_hits = results[-1]
+        else:
+            results = await asyncio.gather(*text_tasks, img_task)
+            text_batches = results[:-1]
+            img_hits = results[-1]
+            web_hits = []
 
         new_chunks: list[str] = []
         for q, hits in zip(unique_queries, text_batches):
@@ -196,6 +207,28 @@ class DeepResearchAgent:
                     "bm25_rank": ih.bm25_rank,
                     "vector_rank": ih.vector_rank,
                 }
+
+        for w_idx, wh in enumerate(web_hits, start=1):
+            w_cid = f"WEB-{w_idx:02d}"
+            w_title = wh.get("title") or f"联网结果 {w_idx}"
+            w_url = wh.get("url") or ""
+            w_snip = wh.get("snippet") or ""
+            if not w_snip and not w_title:
+                continue
+            new_chunks.append(w_cid)
+            state.text_evidences[w_cid] = {
+                "chunk_id": w_cid,
+                "doc_id": w_cid,
+                "title": w_title,
+                "url": w_url,
+                "section": "互联网实时检索",
+                "category": "web",
+                "content": f"【🌐 联网来源：{w_title}】\n{w_snip}" + (f"\n来源网址：{w_url}" if w_url else ""),
+                "score": round(0.0315 - (w_idx * 0.0012), 5),
+                "bm25_rank": None,
+                "vector_rank": None,
+                "matched_query": state.query,
+            }
 
         # 全量模式下：把库中未被检索词直接命中的其余图片/文档也补齐进候选池，支持真正盘点整库
         if is_full:
@@ -278,7 +311,8 @@ class DeepResearchAgent:
 
     async def _reporter_node(self, state: ResearchState, tracer: TraceCollector | None) -> dict[str, Any]:
         """节点 4：强制引用溯源报告生成（支持精简 / 审计 / 全量三种呈现模式）+ 正则幻觉引用校验器."""
-        text_limit = 15 if state.report_style == "full" else (6 if state.report_style == "audit" else 5)
+        base_t_limit = 15 if state.report_style == "full" else (6 if state.report_style == "audit" else 5)
+        text_limit = base_t_limit + (4 if state.enable_web_search else 0)
         img_limit = 20 if state.report_style == "full" else (6 if state.report_style == "audit" else 4)
         ranked_texts = sorted(state.text_evidences.values(), key=lambda x: x["score"], reverse=True)[:text_limit]
         ranked_imgs = sorted(state.image_evidences.values(), key=lambda x: x["score"], reverse=True)[:img_limit]
@@ -316,8 +350,8 @@ class DeepResearchAgent:
                         "你是 Lumina 多模态深度研究报告撰写器 Reporter。\n"
                         f"{active_style_rule}\n"
                         "通用规范：\n"
-                        "1. 严格基于下方提供的【检索文档证据】与【检索多模态图像资产】作答；\n"
-                        "2. 每一条事实或图片介绍末尾必须标注真实证据编号，格式如 [DOC-201#C02] 或 [IMG-UXXXX]；\n"
+                        "1. 严格基于下方提供的【检索文档与联网证据】及【检索多模态图像资产】作答；\n"
+                        "2. 每一条事实或图片介绍末尾必须标注真实证据编号，格式如 [DOC-201#C02]、[USR-XXXX#C01]、[WEB-01] 或 [IMG-UXXXX]；若证据带有来源网址，可同时附上 Markdown 链接 `[标题](网址)`；\n"
                         "3. 陈列图片且存在预览路径时，用 Markdown 图片语法 `![标题](预览路径)` 将图片展示出来；\n"
                         "4. 严禁编造未在证据列表中出现的编号。"
                     ),
@@ -435,6 +469,7 @@ class DeepResearchAgent:
         retrieval_mode: str = "hybrid",
         report_style: str = "concise",
         folder: str | None = None,
+        enable_web_search: bool = False,
         tracer: TraceCollector | None = None,
     ) -> ResearchState:
         state = ResearchState(
@@ -442,6 +477,7 @@ class DeepResearchAgent:
             retrieval_mode=retrieval_mode,
             report_style=report_style,
             folder=folder or None,
+            enable_web_search=enable_web_search,
             max_iterations=self.max_iterations,
         )
         return await self.graph.run(state, tracer=tracer)
@@ -452,6 +488,7 @@ class DeepResearchAgent:
         retrieval_mode: str = "hybrid",
         report_style: str = "concise",
         folder: str | None = None,
+        enable_web_search: bool = False,
         on_token: Callable[[str], Any] | None = None,
         tracer: TraceCollector | None = None,
     ) -> AsyncIterator[tuple[GraphStepEvent, ResearchState]]:
@@ -460,6 +497,7 @@ class DeepResearchAgent:
             retrieval_mode=retrieval_mode,
             report_style=report_style,
             folder=folder or None,
+            enable_web_search=enable_web_search,
             max_iterations=self.max_iterations,
             on_token=on_token,
         )

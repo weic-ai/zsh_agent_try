@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Lumina Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261224t" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261225a" />
 </head>
 <body>
   <div class="app-shell" id="appShell">
@@ -197,6 +197,21 @@
                         <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
                       </svg>
                       <span>知识库</span>
+                    </button>
+
+                    <button
+                      id="btnWebSearch"
+                      class="composer-pill-btn web-toggle-btn"
+                      type="button"
+                      aria-pressed="false"
+                      title="开启后结合互联网实时搜索（直接发送 http/https 网址时无需开启也会自动读取）"
+                    >
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="12" cy="12" r="10" />
+                        <path d="M2 12h20" />
+                        <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
+                      </svg>
+                      <span>联网</span>
                     </button>
 
                     <!-- 仅在「检索资料」模式显示的检索策略控件 -->
@@ -417,6 +432,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261224t"></script>
+  <script src="/static/app.js?v=20261225a"></script>
 </body>
 </html>

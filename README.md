@@ -12,8 +12,8 @@ Lumina 解决两类问题：
 
 | 场景 | 处理方式 | 输出 |
 | --- | --- | --- |
-| 日常对话、写代码、查时间、算术 | 带工具的多轮 Function Calling | 自然语言回复 |
-| 私有知识库问答、需要溯源的技术问题 | 四节点 StateGraph + 混合检索 | 带 `[DOC-xxx]` / `[IMG-xxx]` 角标的报告 |
+| 日常对话、写代码、联网搜索、网页链接解读 | 带工具的多轮 Function Calling（`web_search` / 防 SSRF `fetch_url` / 计算器 / 时间） | 逐字流式自然语言回复（附外部参考链接） |
+| 私有知识库 + 互联网联合深度研究 | 四节点 StateGraph + 混合检索 + 可选实时联网证据 | 带 `[DOC-xxx]` / `[IMG-xxx]` / `[WEB-xx]` 角标的溯源报告 |
 
 系统只有一个输入框，入口会根据问题类型自动路由到「对话核」或「研究核」，也可以手动锁定模式。
 
@@ -269,9 +269,11 @@ app/
 │   └── file_parser.py      # PDF / Word / 文本 / 图片解析
 ├── tools/
 │   ├── registry.py         # Pydantic 反射生成工具 Schema
-│   └── builtin.py          # 时间、计算器、知识库检索等工具
+│   ├── builtin.py          # 时间、计算器、知识库检索等工具
+│   └── web_tools.py        # 联网搜索 (web_search) + 防 SSRF 安全网页正文提取 (fetch_url)
 ├── core/
-│   ├── llm_client.py       # 异步模型网关 + 重试 + Mock
+│   ├── llm_client.py       # 异步流式模型网关 + 原生联网 + 重试 + Mock
+│   ├── database.py         # SQLite 会话跨设备同步 + Embedding 二进制向量增量缓存
 │   ├── config.py           # 多供应商配置
 │   └── trace.py            # Span 追踪
 ├── api/server.py           # FastAPI + SSE
@@ -361,4 +363,4 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 - [x] Stage 3：手写 StateGraph 与多步研究循环
 - [x] Stage 4：Critic 核验、防死循环、引用溯源
 - [x] Stage 5：FastAPI + SSE + 可视化前端
-- [ ] Stage 6：评测基准（Recall@K / 引用准确率）与测试补齐
+- [x] Stage 6：评测基准（Recall@K / 引用准确率 / 5,000 块并发压测）与联网工具生态

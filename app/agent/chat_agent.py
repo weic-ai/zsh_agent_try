@@ -27,6 +27,9 @@ from app.core.llm_client import AsyncLLMClient, _emit_token
 from app.core.trace import TraceCollector
 from app.rag.hybrid_retriever import HybridMultimodalRetriever
 from app.tools.registry import ToolRegistry
+from app.tools.web_tools import fetch_url_async, web_search_async
+
+_URL_DETECT_RE = re.compile(r"https?://[^\s<>\"')\]]+", flags=re.IGNORECASE)
 
 # 仅允许安全数学运算的 AST 操作符白名单
 _SAFE_BIN_OPS: dict[type[ast.operator], Any] = {
@@ -85,8 +88,11 @@ def safe_eval_math(expr: str) -> float | int:
     return _eval(tree)
 
 
-def create_daily_assistant_registry(retriever: HybridMultimodalRetriever | None = None) -> ToolRegistry:
-    """构建日常通用对话 Agent 的实用工具集."""
+def create_daily_assistant_registry(
+    retriever: HybridMultimodalRetriever | None = None,
+    llm_client: AsyncLLMClient | None = None,
+) -> ToolRegistry:
+    """构建日常通用对话 Agent 的实用工具集（时间、AST 计算器、联网搜索、网页正文抓取、本地知识库）."""
     reg = ToolRegistry()
 
     @reg.register()
@@ -111,6 +117,34 @@ def create_daily_assistant_registry(retriever: HybridMultimodalRetriever | None 
         """精确计算数学表达式的值（涉及算术、乘方、开方、统计换算时优先调用，避免心算误差）."""
         val = safe_eval_math(expression)
         return {"expression": expression, "result": round(val, 8) if isinstance(val, float) else val}
+
+    @reg.register(timeout_seconds=18.0)
+    async def fetch_url(
+        url: Annotated[
+            str,
+            Field(description="需要打开读取正文的完整 http:// 或 https:// 网页链接"),
+        ],
+        max_chars: Annotated[
+            int,
+            Field(description="最大提取正文字符数", ge=500, le=12000),
+        ] = 6000,
+    ) -> dict[str, Any]:
+        """打开指定 URL 网页并提取可读标题与正文（当用户消息中包含 http/https 网址要求总结、翻译、阅读或核查时必须优先调用）."""
+        return await fetch_url_async(url=url, max_chars=max_chars)
+
+    @reg.register(timeout_seconds=22.0)
+    async def web_search(
+        query: Annotated[
+            str,
+            Field(description="需要在互联网实时搜索的关键词或具体问题"),
+        ],
+        max_results: Annotated[
+            int,
+            Field(description="返回相关搜索结果条数", ge=1, le=8),
+        ] = 5,
+    ) -> list[dict[str, str]]:
+        """在互联网实时搜索最新新闻、天气、最新版本文档或实时事实，返回网页标题、URL 与摘要."""
+        return await web_search_async(query=query, max_results=max_results, llm_client=llm_client)
 
     if retriever is not None:
         @reg.register()
@@ -190,6 +224,9 @@ class IntentRouter:
         if not retriever.chunks:
             return "chat", "智能路由：当前知识库为空 -> 通用对话 Agent"
 
+        if _URL_DETECT_RE.search(query):
+            return "chat", "智能路由：检测到外部网页链接 -> 调用网页抓取工具 (fetch_url)"
+
         q_low = query.strip().lower()
         if len(q_low) <= 6 and not any(k in q_low for k in cls._RESEARCH_FORCE_HINTS):
             return "chat", "智能路由：短句日常交流 -> 通用对话 Agent"
@@ -212,8 +249,10 @@ class GeneralChatAgent:
     """支持多轮上下文记忆与日常工具调用（时间、计算器、写代码、日常闲聊）的通用对话 Agent."""
 
     SYSTEM_PROMPT = (
-        "你是 Lumina 全能 AI 助手（兼具日常多轮对话、编程算法辅导、工具调用与技术研究能力）。\n"
+        "你是 Lumina 全能 AI 助手（兼具日常多轮对话、联网检索、网页阅读、编程算法辅导与技术研究能力）。\n"
         "- 当用户进行日常聊天、学习咨询、写 C++/Python 代码、翻译或头脑风暴时，请自然、亲切、清晰地直接回答，代码请使用 ```语言 ... ``` 格式；\n"
+        "- 当用户发送了 `http://` 或 `https://` 网页链接要求阅读、总结或提取信息时，请主动调用 `fetch_url` 工具抓取真实网页正文后再作答，切勿凭网址盲猜；\n"
+        "- 当涉及最新新闻、实时事实、最新开源版本或用户要求上网查询时，可调用 `web_search` 工具（或在已开启联网模式下结合实时搜索结果），并在引用外部信息时附上 `[来源标题](https://...)` 链接；\n"
         "- 当涉及当前日期时间或数学算式计算时，请主动调用 `get_current_datetime` 或 `calculate_math` 工具获取精确结果；\n"
         "- 保持回答简洁有条理，充分结合多轮上下文记住用户之前说过的话。"
     )
@@ -225,7 +264,7 @@ class GeneralChatAgent:
         max_history_messages: int = 12,
     ) -> None:
         self.llm = llm_client
-        self.registry = create_daily_assistant_registry(retriever)
+        self.registry = create_daily_assistant_registry(retriever, llm_client=llm_client)
         self.max_history_messages = max_history_messages
 
     async def chat_turn(
@@ -233,10 +272,11 @@ class GeneralChatAgent:
         user_message: str,
         history: list[dict[str, str]] | None = None,
         report_style: str = "concise",
+        enable_web_search: bool = False,
         on_token: Callable[[str], Any] | None = None,
         tracer: TraceCollector | None = None,
     ) -> dict[str, Any]:
-        """执行一轮带历史记忆、工具调用与可选增量 Token 流式回调的日常对话."""
+        """执行一轮带历史记忆、联网搜索/网页抓取工具与增量 Token 流式回调的日常对话."""
         trimmed_history = [
             {"role": m["role"], "content": m["content"]}
             for m in (history or [])[-self.max_history_messages :]
@@ -246,7 +286,9 @@ class GeneralChatAgent:
         used_tools: list[dict[str, Any]] = []
 
         if self.llm.config.provider == "mock":
-            reply = self._offline_smart_reply(user_message, trimmed_history, used_tools)
+            reply = await self._offline_smart_reply(
+                user_message, trimmed_history, used_tools, enable_web_search=enable_web_search
+            )
             if on_token is not None and reply:
                 for idx in range(0, len(reply), 6):
                     await asyncio.sleep(0.012)
@@ -259,19 +301,38 @@ class GeneralChatAgent:
             "full": "当前呈现偏好：全量模式（若涉及知识库/图库盘点，对所有条目包括不相关项也逐一完整描述）。",
         }.get(report_style, "")
 
+        has_explicit_url = bool(_URL_DETECT_RE.search(user_message))
+        web_hint = ""
+        if has_explicit_url:
+            web_hint = "提示：用户消息中包含网页 URL，请优先调用 `fetch_url` 工具读取该网页真实内容后回答。"
+        elif enable_web_search:
+            web_hint = (
+                "提示：用户已开启【🌐 联网搜索模式】。若问题涉及实时动态、近期事件、最新版本或外部事实，"
+                "请积极利用联网搜索能力（或调用 `web_search` / `fetch_url` 工具）核实最新信息，并用 `[网页标题](https://...)` 附上参考链接。"
+            )
+
+        sys_content = "\n".join(x for x in (self.SYSTEM_PROMPT, style_hint, web_hint) if x).strip()
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": f"{self.SYSTEM_PROMPT}\n{style_hint}".strip()},
+            {"role": "system", "content": sys_content},
             *trimmed_history,
             {"role": "user", "content": user_message},
         ]
         schemas = self.registry.export_schemas()
+        # 当开启联网且消息不含特定 URL 时，在百炼通道同步开启原生 enable_search 实现约 1 秒首字流式联网回答
+        use_native_bailian_search = bool(
+            enable_web_search and not has_explicit_url and self.llm.config.provider == "bailian"
+        )
 
         final_reply = ""
         for step in range(1, 5):
             active_tools = schemas if step < 4 else None
             if on_token is not None:
                 resp = await self.llm.chat_stream(
-                    messages, tools=active_tools, on_token=on_token, tracer=tracer
+                    messages,
+                    tools=active_tools,
+                    on_token=on_token,
+                    enable_search=use_native_bailian_search,
+                    tracer=tracer,
                 )
             else:
                 resp = await self.llm.chat(messages, tools=active_tools, tracer=tracer)
@@ -290,15 +351,36 @@ class GeneralChatAgent:
 
         return {"reply": final_reply, "used_tools": used_tools}
 
-    def _offline_smart_reply(
+    async def _offline_smart_reply(
         self,
         user_message: str,
         history: list[dict[str, str]],
         used_tools: list[dict[str, Any]],
+        enable_web_search: bool = False,
     ) -> str:
-        """未配 API Key 时的本地离线对话兜底（依然支持真实时间工具、AST 计算器与多轮记忆演示）."""
+        """未配 API Key 时的本地离线对话兜底（支持时间、AST 计算器、安全网页抓取与模拟联网演示）."""
         q = user_message.strip()
         q_low = q.lower()
+
+        url_match = _URL_DETECT_RE.search(q)
+        if url_match:
+            target_url = url_match.group(0)
+            out = await self.registry.execute("fetch_url", {"url": target_url})
+            used_tools.append({"name": "fetch_url", "arguments": json.dumps({"url": target_url}, ensure_ascii=False), "output": out})
+            try:
+                parsed = json.loads(out)
+                if isinstance(parsed, dict) and parsed.get("content"):
+                    preview = parsed["content"][:320].replace("\n", " ")
+                    return f"已为你抓取网页 **{parsed.get('title') or target_url}** 的正文（共 {parsed.get('char_count', 0)} 字）：\n\n> {preview}…"
+            except Exception:
+                pass
+            return f"网页抓取工具返回：\n```\n{out[:400]}\n```"
+
+        if enable_web_search:
+            hits = await web_search_async(q, max_results=3, llm_client=self.llm)
+            used_tools.append({"name": "web_search", "arguments": json.dumps({"query": q}, ensure_ascii=False), "output": json.dumps(hits, ensure_ascii=False)})
+            bullets = "\n".join(f"- [{h['title']}]({h['url']})：{h['snippet']}" for h in hits)
+            return f"已通过 **联网搜索** 检索「{q}」：\n\n{bullets}"
 
         if any(k in q_low for k in ("几点", "几号", "日期", "时间", "星期")):
             now = datetime.datetime.now()

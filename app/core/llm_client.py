@@ -116,21 +116,24 @@ class AsyncLLMClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
         on_token: Callable[[str], Any] | None = None,
+        enable_search: bool = False,
         tracer: TraceCollector | None = None,
     ) -> LLMResponse:
-        """增量流式对话：边生成边通过 on_token 回调推送增量文本片段，并兼容 Tool Call 聚合."""
+        """增量流式对话：边生成边通过 on_token 回调推送增量文本片段，兼容 Tool Call 聚合与百炼原生联网搜索."""
         if tracer is not None:
             with tracer.start_span(
                 name=f"llm_stream:{self.config.model}",
                 kind="llm",
                 provider=self.config.provider,
                 msg_count=len(messages),
+                web_search=enable_search,
             ) as span:
                 resp = await self._stream_chat_with_retry(
                     messages=messages,
                     tools=tools,
                     model_name=self.config.model,
                     on_token=on_token,
+                    enable_search=enable_search,
                 )
                 span.prompt_tokens = resp.prompt_tokens
                 span.completion_tokens = resp.completion_tokens
@@ -141,6 +144,7 @@ class AsyncLLMClient:
             tools=tools,
             model_name=self.config.model,
             on_token=on_token,
+            enable_search=enable_search,
         )
 
     async def _stream_chat_with_retry(
@@ -149,6 +153,7 @@ class AsyncLLMClient:
         tools: list[dict[str, Any]] | None,
         model_name: str,
         on_token: Callable[[str], Any] | None,
+        enable_search: bool = False,
     ) -> LLMResponse:
         if self.config.provider == "mock":
             resp = await self._mock_chat(messages, tools)
@@ -164,6 +169,8 @@ class AsyncLLMClient:
             "temperature": self.config.temperature,
             "stream": True,
         }
+        if enable_search and self.config.provider == "bailian":
+            payload["enable_search"] = True
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
