@@ -27,6 +27,7 @@ const elEngineBadge = document.getElementById("engineBadge");
 const elKbBadge = document.getElementById("kbBadge");
 const elQueryInput = document.getElementById("queryInput");
 const elRetrievalMode = document.getElementById("retrievalMode");
+const elResearchFolderSelect = document.getElementById("researchFolderSelect");
 const elBtnRun = document.getElementById("btnRun");
 const elGraphCard = document.getElementById("graphCard");
 const elGraphStatusText = document.getElementById("graphStatusText");
@@ -48,10 +49,52 @@ const elBtnComposerKb = document.getElementById("btnComposerKb");
 const elAppShell = document.getElementById("appShell");
 const elSessionOverlay = document.getElementById("sessionOverlay");
 const elSidebarKbCount = document.getElementById("sidebarKbCount");
+const elSidebarFolderList = document.getElementById("sidebarFolderList");
 const elSessionCountMeta = document.getElementById("sessionCountMeta");
 const elSessionSearchWrap = document.getElementById("sessionSearchWrap");
 const elSessionSearchInput = document.getElementById("sessionSearchInput");
 let sessionSearchQuery = "";
+let allKbItems = [];
+let allKbFolders = [];
+let activeFolderFilter = "";
+let selectedDocIds = new Set();
+let editingDocId = null;
+
+function syncFolderSelectors(folders) {
+  allKbFolders = Array.isArray(folders) ? [...folders] : [];
+
+  const datalist = document.getElementById("folderDatalist");
+  if (datalist) {
+    const opts = new Set(["未分类", ...allKbFolders]);
+    datalist.innerHTML = [...opts].map((f) => `<option value="${escapeHtml(f)}"></option>`).join("");
+  }
+
+  if (elResearchFolderSelect) {
+    const prev = elResearchFolderSelect.value;
+    elResearchFolderSelect.innerHTML =
+      `<option value="">全部资料</option>` +
+      allKbFolders.map((f) => `<option value="${escapeHtml(f)}">📁 ${escapeHtml(f)}</option>`).join("");
+    if (prev && allKbFolders.includes(prev)) elResearchFolderSelect.value = prev;
+  }
+
+  if (elSidebarFolderList) {
+    if (!allKbFolders.length) {
+      elSidebarFolderList.innerHTML = "";
+    } else {
+      elSidebarFolderList.innerHTML = allKbFolders
+        .map(
+          (f) => `
+          <button class="sidebar-folder-btn" type="button" data-sidebar-folder="${escapeHtml(f)}" title="打开文件夹「${escapeHtml(f)}」">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z" />
+            </svg>
+            <span class="sidebar-folder-name">${escapeHtml(f)}</span>
+          </button>`
+        )
+        .join("");
+    }
+  }
+}
 
 function setWorkspaceMode(mode, persist = true) {
   const next = mode === "research" ? "research" : "chat";
@@ -429,6 +472,7 @@ async function refreshStatus() {
     const kbText = `${data.text_chunk_count} 文本 · ${data.image_chunk_count} 图像`;
     elKbBadge.textContent = kbText;
     if (elSidebarKbCount) elSidebarKbCount.textContent = kbText;
+    syncFolderSelectors(data.folders || []);
     allowKeyUpdate = data.allow_key_update !== false;
     const keyBtn = document.getElementById("btnOpenKey");
     if (keyBtn) keyBtn.classList.toggle("hidden", !allowKeyUpdate);
@@ -706,6 +750,7 @@ async function sendMessage() {
         agent_mode: forceMode,
         retrieval_mode: elRetrievalMode.value,
         report_style: currentReportStyle,
+        folder: elResearchFolderSelect ? elResearchFolderSelect.value : "",
         max_iterations: 2,
         history: chatHistory.slice(-12),
         attachments: attachmentIds,
@@ -955,7 +1000,109 @@ elQueryInput.addEventListener("keydown", (e) => {
 setWorkspaceMode(currentAgentMode, false);
 syncEmptyState();
 
-// 文档管理：列出 / 删除已上传与内置示例文档
+// 文档管理：列出 / 文件夹分组 / 重命名 / 批量划入文件夹 / 预览 / 删除
+function getVisibleKbItems() {
+  if (!activeFolderFilter) return allKbItems;
+  return allKbItems.filter((it) => (it.category || "未分类") === activeFolderFilter);
+}
+
+function updateBatchFolderBar() {
+  const bar = document.getElementById("batchFolderBar");
+  const countEl = document.getElementById("batchSelectedCount");
+  const selectAll = document.getElementById("chkSelectAllDocs");
+  const visible = getVisibleKbItems();
+  const visibleIds = new Set(visible.map((it) => it.doc_id || it.file_id).filter(Boolean));
+  for (const id of [...selectedDocIds]) {
+    if (!visibleIds.has(id)) selectedDocIds.delete(id);
+  }
+  const n = selectedDocIds.size;
+  if (bar) bar.classList.toggle("hidden", n === 0);
+  if (countEl) countEl.textContent = `已选 ${n} 项`;
+  if (selectAll) {
+    selectAll.checked = visible.length > 0 && n === visible.length;
+    selectAll.indeterminate = n > 0 && n < visible.length;
+  }
+}
+
+function renderFolderTabs() {
+  const tabsEl = document.getElementById("folderTabs");
+  const delFolderBtn = document.getElementById("btnDeleteActiveFolder");
+  if (!tabsEl) return;
+
+  if (activeFolderFilter && !allKbFolders.includes(activeFolderFilter)) {
+    activeFolderFilter = "";
+  }
+
+  const counts = {};
+  for (const it of allKbItems) {
+    const f = (it.category || "未分类").trim() || "未分类";
+    counts[f] = (counts[f] || 0) + 1;
+  }
+
+  const tabsHtml = [
+    `<button class="folder-tab${activeFolderFilter === "" ? " active" : ""}" type="button" data-folder-tab="">全部 (${allKbItems.length})</button>`,
+    ...allKbFolders.map(
+      (f) =>
+        `<button class="folder-tab${activeFolderFilter === f ? " active" : ""}" type="button" data-folder-tab="${escapeHtml(f)}">📁 ${escapeHtml(f)} (${counts[f] || 0})</button>`
+    ),
+  ];
+  tabsEl.innerHTML = tabsHtml.join("");
+
+  if (delFolderBtn) {
+    delFolderBtn.classList.toggle("hidden", !activeFolderFilter || activeFolderFilter === "未分类");
+  }
+  const catInput = document.getElementById("docCatInput");
+  if (catInput && activeFolderFilter) {
+    catInput.value = activeFolderFilter;
+  }
+}
+
+function renderUploadListFiltered() {
+  const box = document.getElementById("uploadList");
+  const countEl = document.getElementById("docListCount");
+  if (!box) return;
+  const visible = getVisibleKbItems();
+  if (countEl) countEl.textContent = String(visible.length);
+
+  if (!visible.length) {
+    const msg = activeFolderFilter
+      ? `文件夹「${escapeHtml(activeFolderFilter)}」中暂无资料，可勾选其他资料移入，或直接上传到此文件夹。`
+      : "当前知识库为空（0 文本 · 0 图像），可上传文件或点击右上「加载示例」";
+    box.innerHTML = `<div class="empty-small">${msg}</div>`;
+    updateBatchFolderBar();
+    return;
+  }
+
+  box.innerHTML = visible
+    .map((it) => {
+      const icon = it.kind === "image" ? "🖼" : "📄";
+      const source = it.type === "file" ? "文件上传" : (it.type === "seed" ? "内置示例" : "文本导入");
+      const folder = (it.category || "未分类").trim() || "未分类";
+      const lookupId = it.doc_id || it.file_id || "";
+      const checked = selectedDocIds.has(lookupId) ? " checked" : "";
+      return `
+        <div class="upload-item" data-view-id="${escapeHtml(lookupId)}" role="button" tabindex="0" title="点击查看内容">
+          <input class="doc-check" type="checkbox" data-select-id="${escapeHtml(lookupId)}"${checked} aria-label="选择文档" />
+          <span class="upload-icon">${icon}</span>
+          <div class="upload-item-main">
+            <div class="upload-item-name" title="${escapeHtml(it.filename || "")}">[${escapeHtml(it.doc_id || "")}] ${escapeHtml(it.filename || "未命名")}</div>
+            <div class="upload-item-meta">📁 ${escapeHtml(folder)} · ${source} · ${Number(it.chunks) || 0} 块</div>
+          </div>
+          <div class="upload-actions">
+            <button class="upload-view-btn" type="button" data-view-id="${escapeHtml(lookupId)}" title="查看内容">查看</button>
+            <button class="upload-edit-btn" type="button" data-edit-id="${escapeHtml(lookupId)}"
+              data-edit-title="${escapeHtml(it.filename || "")}"
+              data-edit-folder="${escapeHtml(folder)}" title="重命名或更改文件夹">编辑</button>
+            <button class="upload-del" type="button" title="删除该文档"
+              data-del-type="${it.type}" data-file-id="${escapeHtml(it.file_id || "")}"
+              data-doc-id="${escapeHtml(it.doc_id || "")}">🗑</button>
+          </div>
+        </div>`;
+    })
+    .join("");
+  updateBatchFolderBar();
+}
+
 async function loadUploadList() {
   const box = document.getElementById("uploadList");
   const countEl = document.getElementById("docListCount");
@@ -966,38 +1113,53 @@ async function loadUploadList() {
     const res = await apiFetch("/api/uploads");
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "加载失败");
-    const items = data.items || [];
-    countEl.textContent = items.length;
+    allKbItems = data.items || [];
+    syncFolderSelectors(data.folders || []);
     if (restoreBtn) {
       restoreBtn.classList.toggle("hidden", !data.has_deleted_seeds);
     }
-    if (!items.length) {
-      box.innerHTML = `<div class="empty-small">当前知识库为空（0 文本 · 0 图像），可上传文件或点击右上「恢复示例」</div>`;
-      return;
-    }
-    box.innerHTML = items.map((it) => {
-      const icon = it.kind === "image" ? "🖼" : "📄";
-      const source = it.type === "file" ? "文件上传" : (it.type === "seed" ? "内置示例" : "文本导入");
-      const lookupId = it.doc_id || it.file_id || "";
-      return `
-        <div class="upload-item" data-view-id="${escapeHtml(lookupId)}" role="button" tabindex="0" title="点击查看内容">
-          <span class="upload-icon">${icon}</span>
-          <div class="upload-item-main">
-            <div class="upload-item-name" title="${escapeHtml(it.filename || "")}">[${escapeHtml(it.doc_id || "")}] ${escapeHtml(it.filename || "未命名")}</div>
-            <div class="upload-item-meta">${source} · ${Number(it.chunks) || 0} 块</div>
-          </div>
-          <div class="upload-actions">
-            <button class="upload-view-btn" type="button" data-view-id="${escapeHtml(lookupId)}" title="查看内容">查看</button>
-            <button class="upload-del" type="button" title="删除该文档"
-              data-del-type="${it.type}" data-file-id="${escapeHtml(it.file_id || "")}"
-              data-doc-id="${escapeHtml(it.doc_id || "")}">🗑</button>
-          </div>
-        </div>`;
-    }).join("");
+    renderFolderTabs();
+    renderUploadListFiltered();
   } catch (err) {
-    countEl.textContent = "0";
+    if (countEl) countEl.textContent = "0";
     box.innerHTML = `<div class="empty-small">加载失败：${escapeHtml(err.message)}</div>`;
   }
+}
+
+async function promptCreateFolder(openManagerAfter = false) {
+  const raw = prompt("请输入新文件夹名称（例如：数据结构、课程讲义、美食照片）：");
+  if (raw === null) return;
+  const name = raw.trim();
+  if (!name) return;
+  try {
+    const res = await apiFetch("/api/folders", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "创建失败");
+    syncFolderSelectors(data.folders || []);
+    activeFolderFilter = name;
+    if (openManagerAfter) {
+      document.getElementById("ingestModal").classList.remove("hidden");
+    }
+    await loadUploadList();
+  } catch (err) {
+    alert(err.message);
+  }
+}
+
+function openDocEditModal(docId, currentTitle, currentFolder) {
+  editingDocId = docId;
+  const modal = document.getElementById("docEditModal");
+  const titleInput = document.getElementById("editDocTitleInput");
+  const folderInput = document.getElementById("editDocFolderInput");
+  if (!modal) return;
+  titleInput.value = currentTitle || "";
+  folderInput.value = currentFolder || "未分类";
+  modal.classList.remove("hidden");
+  setTimeout(() => titleInput.focus(), 30);
 }
 
 async function openDocumentPreview(lookupId) {
@@ -1025,7 +1187,7 @@ async function openDocumentPreview(lookupId) {
     const sourceLabel = data.type === "file" ? "文件上传" : (data.type === "seed" ? "内置示例" : "文本导入");
     titleEl.textContent = data.title || data.doc_id || "文档预览";
     idEl.textContent = data.doc_id || lookupId;
-    metaEl.textContent = `${sourceLabel} · 分类: ${data.category || "default"} · 共 ${data.chunk_count || 0} 个知识块`;
+    metaEl.textContent = `📁 ${data.category || "未分类"} · ${sourceLabel} · 共 ${data.chunk_count || 0} 个知识块`;
 
     if (data.url) {
       linkEl.href = data.url;
@@ -1074,9 +1236,151 @@ async function openDocumentPreview(lookupId) {
 }
 
 document.getElementById("btnOpenIngest").addEventListener("click", () => {
+  activeFolderFilter = "";
+  selectedDocIds.clear();
   document.getElementById("ingestModal").classList.remove("hidden");
   loadUploadList();
 });
+
+const elBtnSidebarNewFolder = document.getElementById("btnSidebarNewFolder");
+if (elBtnSidebarNewFolder) {
+  elBtnSidebarNewFolder.addEventListener("click", () => promptCreateFolder(true));
+}
+if (elSidebarFolderList) {
+  elSidebarFolderList.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-sidebar-folder]");
+    if (!btn) return;
+    activeFolderFilter = btn.getAttribute("data-sidebar-folder") || "";
+    selectedDocIds.clear();
+    document.getElementById("ingestModal").classList.remove("hidden");
+    closeSessionDrawer();
+    loadUploadList();
+  });
+}
+
+const elFolderTabs = document.getElementById("folderTabs");
+if (elFolderTabs) {
+  elFolderTabs.addEventListener("click", (e) => {
+    const tab = e.target.closest("[data-folder-tab]");
+    if (!tab) return;
+    activeFolderFilter = tab.getAttribute("data-folder-tab") || "";
+    selectedDocIds.clear();
+    renderFolderTabs();
+    renderUploadListFiltered();
+  });
+}
+
+const elBtnNewFolder = document.getElementById("btnNewFolder");
+if (elBtnNewFolder) {
+  elBtnNewFolder.addEventListener("click", () => promptCreateFolder(false));
+}
+
+const elBtnDeleteActiveFolder = document.getElementById("btnDeleteActiveFolder");
+if (elBtnDeleteActiveFolder) {
+  elBtnDeleteActiveFolder.addEventListener("click", async () => {
+    if (!activeFolderFilter || activeFolderFilter === "未分类") return;
+    if (!confirm(`删除文件夹「${activeFolderFilter}」？（仅取消分组，不会删除里面的文件，原文件会归入「未分类」）`)) return;
+    try {
+      const res = await apiFetch(`/api/folders/${encodeURIComponent(activeFolderFilter)}`, { method: "DELETE" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "删除失败");
+      activeFolderFilter = "";
+      selectedDocIds.clear();
+      await loadUploadList();
+      await refreshStatus();
+    } catch (err) {
+      alert(err.message);
+    }
+  });
+}
+
+const elChkSelectAll = document.getElementById("chkSelectAllDocs");
+if (elChkSelectAll) {
+  elChkSelectAll.addEventListener("change", () => {
+    const visible = getVisibleKbItems();
+    if (elChkSelectAll.checked) {
+      for (const it of visible) {
+        const id = it.doc_id || it.file_id;
+        if (id) selectedDocIds.add(id);
+      }
+    } else {
+      selectedDocIds.clear();
+    }
+    renderUploadListFiltered();
+  });
+}
+
+const elBtnCancelBatch = document.getElementById("btnCancelBatchSelect");
+if (elBtnCancelBatch) {
+  elBtnCancelBatch.addEventListener("click", () => {
+    selectedDocIds.clear();
+    renderUploadListFiltered();
+  });
+}
+
+const elBtnApplyBatchFolder = document.getElementById("btnApplyBatchFolder");
+if (elBtnApplyBatchFolder) {
+  elBtnApplyBatchFolder.addEventListener("click", async () => {
+    if (!selectedDocIds.size) return;
+    const input = document.getElementById("batchFolderInput");
+    const folder = (input ? input.value : "").trim();
+    if (!folder) {
+      alert("请输入或选择目标文件夹名称");
+      if (input) input.focus();
+      return;
+    }
+    elBtnApplyBatchFolder.disabled = true;
+    try {
+      const res = await apiFetch("/api/documents/batch-folder", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ doc_ids: [...selectedDocIds], folder }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "移动失败");
+      selectedDocIds.clear();
+      if (input) input.value = "";
+      activeFolderFilter = folder;
+      await loadUploadList();
+      await refreshStatus();
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      elBtnApplyBatchFolder.disabled = false;
+    }
+  });
+}
+
+const elBtnSaveDocEdit = document.getElementById("btnSaveDocEdit");
+if (elBtnSaveDocEdit) {
+  elBtnSaveDocEdit.addEventListener("click", async () => {
+    if (!editingDocId) return;
+    const title = document.getElementById("editDocTitleInput").value.trim();
+    const folder = document.getElementById("editDocFolderInput").value.trim() || "未分类";
+    if (!title) {
+      alert("名称不能为空");
+      return;
+    }
+    elBtnSaveDocEdit.disabled = true;
+    try {
+      const res = await apiFetch(`/api/documents/${encodeURIComponent(editingDocId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title, folder }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "保存失败");
+      document.getElementById("docEditModal").classList.add("hidden");
+      editingDocId = null;
+      await loadUploadList();
+      await refreshStatus();
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      elBtnSaveDocEdit.disabled = false;
+    }
+  });
+}
 
 document.getElementById("btnRefreshDocs").addEventListener("click", loadUploadList);
 
@@ -1088,6 +1392,8 @@ document.getElementById("btnClearAllDocs").addEventListener("click", async () =>
     const res = await apiFetch("/api/kb/clear", { method: "POST" });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "清空失败");
+    activeFolderFilter = "";
+    selectedDocIds.clear();
     startNewSession();
     await loadUploadList();
     await refreshStatus();
@@ -1116,6 +1422,27 @@ document.getElementById("btnRestoreSeeds").addEventListener("click", async () =>
 
 const elUploadListBox = document.getElementById("uploadList");
 elUploadListBox.addEventListener("click", async (e) => {
+  const checkbox = e.target.closest("[data-select-id]");
+  if (checkbox) {
+    e.stopPropagation();
+    const sid = checkbox.getAttribute("data-select-id");
+    if (checkbox.checked) selectedDocIds.add(sid);
+    else selectedDocIds.delete(sid);
+    updateBatchFolderBar();
+    return;
+  }
+
+  const editBtn = e.target.closest("[data-edit-id]");
+  if (editBtn) {
+    e.stopPropagation();
+    openDocEditModal(
+      editBtn.getAttribute("data-edit-id"),
+      editBtn.getAttribute("data-edit-title"),
+      editBtn.getAttribute("data-edit-folder")
+    );
+    return;
+  }
+
   const btn = e.target.closest("[data-del-type]");
   if (btn) {
     e.stopPropagation();
@@ -1150,25 +1477,31 @@ elUploadListBox.addEventListener("click", async (e) => {
 elUploadListBox.addEventListener("keydown", (e) => {
   if (e.key === "Enter" || e.key === " ") {
     const item = e.target.closest(".upload-item[data-view-id]");
-    if (item && !e.target.closest("[data-del-type]")) {
+    if (item && !e.target.closest("[data-del-type]") && !e.target.closest("[data-edit-id]") && !e.target.closest("[data-select-id]")) {
       e.preventDefault();
       openDocumentPreview(item.getAttribute("data-view-id"));
     }
   }
 });
 
-// 点击预览弹窗遮罩或按 Esc 关闭预览弹窗
+// 点击预览/编辑弹窗遮罩或按 Esc 关闭弹窗
 const elDocPreviewModal = document.getElementById("docPreviewModal");
+const elDocEditModal = document.getElementById("docEditModal");
 if (elDocPreviewModal) {
   elDocPreviewModal.addEventListener("click", (e) => {
-    if (e.target === elDocPreviewModal) {
-      elDocPreviewModal.classList.add("hidden");
-    }
+    if (e.target === elDocPreviewModal) elDocPreviewModal.classList.add("hidden");
+  });
+}
+if (elDocEditModal) {
+  elDocEditModal.addEventListener("click", (e) => {
+    if (e.target === elDocEditModal) elDocEditModal.classList.add("hidden");
   });
 }
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
-    if (elDocPreviewModal && !elDocPreviewModal.classList.contains("hidden")) {
+    if (elDocEditModal && !elDocEditModal.classList.contains("hidden")) {
+      elDocEditModal.classList.add("hidden");
+    } else if (elDocPreviewModal && !elDocPreviewModal.classList.contains("hidden")) {
       elDocPreviewModal.classList.add("hidden");
     }
   }
@@ -1184,6 +1517,7 @@ document.getElementById("modalFileInput").addEventListener("change", async (e) =
   if (!files.length) return;
   const btn = document.getElementById("btnModalUploadFile");
   const hint = document.getElementById("modalUploadHint");
+  const targetFolder = activeFolderFilter || "未分类";
   btn.disabled = true;
   let okCount = 0;
   for (const f of files) {
@@ -1191,6 +1525,7 @@ document.getElementById("modalFileInput").addEventListener("change", async (e) =
     const fd = new FormData();
     fd.append("file", f, f.name);
     fd.append("ingest", "true");
+    fd.append("category", targetFolder);
     try {
       const res = await apiFetch("/api/upload", { method: "POST", body: fd });
       const data = await res.json();
@@ -1201,7 +1536,7 @@ document.getElementById("modalFileInput").addEventListener("change", async (e) =
     }
   }
   btn.disabled = false;
-  hint.textContent = okCount ? `✓ 已成功入库 ${okCount} 个文件` : "支持多选，直接入库不触发对话";
+  hint.textContent = okCount ? `✓ 已成功入库 ${okCount} 个文件到「${targetFolder}」` : "支持多选，直接入库不触发对话";
   await loadUploadList();
   await refreshStatus();
 });

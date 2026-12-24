@@ -312,6 +312,66 @@ body {
   color: var(--label-3);
 }
 
+.sidebar-mini-add {
+  border: none;
+  background: transparent;
+  color: var(--label-2);
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+  font-size: 0.9375rem;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.sidebar-mini-add:hover {
+  background: var(--fill-2);
+  color: var(--label);
+}
+
+.sidebar-folder-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 152px;
+  overflow-y: auto;
+  padding-bottom: 4px;
+}
+
+.sidebar-folder-btn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 34px;
+  padding: 0 12px;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--label);
+  font-family: var(--font);
+  font-size: var(--text-footnote);
+  cursor: pointer;
+  text-align: left;
+  transition: background var(--dur-fast) ease;
+}
+
+.sidebar-folder-btn:hover {
+  background: var(--fill-2);
+}
+
+.sidebar-folder-name {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .sidebar-footer {
   font-size: var(--text-caption-2);
   color: var(--label-2);
@@ -1605,6 +1665,102 @@ input:focus,
 .upload-view-btn:hover {
   background: var(--accent-fill);
   color: #ffffff;
+}
+
+/* ================= Folder Tabs & Batch Assignment ================= */
+.folder-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.folder-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex: 1;
+}
+
+.folder-tab {
+  border: 0.5px solid var(--separator);
+  background: var(--bg-2);
+  color: var(--label-2);
+  border-radius: var(--radius-pill);
+  padding: 4px 11px;
+  font-family: var(--font);
+  font-size: var(--text-caption-1);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease, border-color var(--dur-fast) ease;
+}
+
+.folder-tab:hover {
+  background: var(--fill-2);
+  color: var(--label);
+}
+
+.folder-tab.active {
+  background: var(--accent-fill);
+  border-color: var(--accent-fill);
+  color: #ffffff;
+}
+
+.batch-folder-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  background: var(--accent-tint);
+}
+
+.batch-folder-bar input {
+  flex: 1;
+  min-width: 140px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  background: #ffffff;
+  font-size: var(--text-caption-1);
+}
+
+.select-all-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+}
+
+.doc-check {
+  flex: 0 0 auto;
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent-fill);
+  cursor: pointer;
+}
+
+.upload-edit-btn {
+  border: none;
+  background: var(--fill-2);
+  color: var(--label);
+  border-radius: 7px;
+  padding: 4px 9px;
+  font-size: var(--text-caption-1);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--dur-fast) ease;
+}
+
+.upload-edit-btn:hover {
+  background: var(--fill-hover);
+}
+
+#docEditModal {
+  z-index: 66;
 }
 
 /* ================= Document Preview Modal ================= */

@@ -69,6 +69,7 @@ class AgentStreamRequest(BaseModel):
     agent_mode: str = Field(default="auto", pattern="^(auto|chat|research)$")
     retrieval_mode: str = Field(default="hybrid", pattern="^(hybrid|bm25|vector)$")
     report_style: str = Field(default="concise", pattern="^(concise|audit|full)$")
+    folder: str = Field(default="", max_length=60, description="可选：仅在指定文件夹内检索")
     max_iterations: int = Field(default=2, ge=1, le=4)
     history: list[ChatTurnItem] = Field(default_factory=list)
     attachments: list[str] = Field(default_factory=list, max_length=6, description="已上传附件的 file_id 列表")
@@ -76,8 +77,22 @@ class AgentStreamRequest(BaseModel):
 
 class DocumentIngestRequest(BaseModel):
     title: str = Field(..., min_length=2, max_length=120)
-    category: str = Field(default="custom", max_length=40)
+    category: str = Field(default="未分类", max_length=60)
     content: str = Field(..., min_length=10, max_length=30000)
+
+
+class DocumentMetaUpdateRequest(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=160)
+    folder: str | None = Field(default=None, max_length=60)
+
+
+class BatchFolderRequest(BaseModel):
+    doc_ids: list[str] = Field(..., min_length=1, max_length=200)
+    folder: str = Field(default="未分类", max_length=60)
+
+
+class FolderCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=60)
 
 
 class ApiKeyUpdateRequest(BaseModel):
@@ -92,6 +107,8 @@ class LuminaRuntime:
         self.custom_chunks: list[DocumentChunk] = []
         # 默认初始为空库（0 文本 · 0 图像），仅在用户手动点击「加载示例」时载入内置示例
         self.deleted_seed_doc_ids: set[str] = {c.doc_id for c in build_seed_chunks(self.chunker)}
+        self.folders: list[str] = []
+        self.seed_overrides: dict[str, dict[str, str]] = {}
         self.llm_client = AsyncLLMClient()
         self.retriever = HybridMultimodalRetriever(llm_client=self.llm_client, rrf_k=60)
         self.agent = DeepResearchAgent(llm_client=self.llm_client, retriever=self.retriever)
@@ -99,7 +116,7 @@ class LuminaRuntime:
         self._initialized = False
 
     def load_persisted_state(self) -> None:
-        """从 data/kb_state.json 恢复用户上传文档、导入文本及已删除的内置示例记录."""
+        """从 data/kb_state.json 恢复用户上传文档、导入文本、文件夹及已删除的内置示例记录."""
         if not KB_STATE_PATH.is_file():
             return
         try:
@@ -108,6 +125,16 @@ class LuminaRuntime:
             return
 
         self.deleted_seed_doc_ids = set(raw.get("deleted_seed_doc_ids") or [])
+        self.folders = [
+            str(f).strip()
+            for f in (raw.get("folders") or [])
+            if isinstance(f, str) and f.strip()
+        ]
+        self.seed_overrides = {
+            str(k): dict(v)
+            for k, v in (raw.get("seed_overrides") or {}).items()
+            if isinstance(v, dict)
+        }
         self.custom_chunks = [
             DocumentChunk(
                 chunk_id=c["chunk_id"],
@@ -141,6 +168,8 @@ class LuminaRuntime:
         }
         payload = {
             "deleted_seed_doc_ids": sorted(self.deleted_seed_doc_ids),
+            "folders": sorted(set(self.folders)),
+            "seed_overrides": self.seed_overrides,
             "uploads": serializable_uploads,
             "custom_chunks": [
                 {
@@ -157,7 +186,38 @@ class LuminaRuntime:
         KB_STATE_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def active_seed_chunks(self) -> list[DocumentChunk]:
-        return [c for c in build_seed_chunks(self.chunker) if c.doc_id not in self.deleted_seed_doc_ids]
+        chunks: list[DocumentChunk] = []
+        for c in build_seed_chunks(self.chunker):
+            if c.doc_id in self.deleted_seed_doc_ids:
+                continue
+            ov = self.seed_overrides.get(c.doc_id)
+            if ov:
+                if ov.get("title"):
+                    c.title = ov["title"]
+                if ov.get("folder"):
+                    c.metadata["category"] = ov["folder"]
+            chunks.append(c)
+        return chunks
+
+    def all_folders(self) -> list[str]:
+        """汇总所有手动创建的文件夹与生效文档所在的文件夹列表."""
+        found: set[str] = {f.strip() for f in self.folders if f.strip()}
+        for entry in UPLOAD_REGISTRY.values():
+            cat = (entry.get("category") or "").strip()
+            if cat:
+                found.add(cat)
+        for c in self.active_seed_chunks() + self.custom_chunks:
+            cat = str((c.metadata or {}).get("category") or "").strip()
+            if cat:
+                found.add(cat)
+        return sorted(found)
+
+    def sync_metadata_fast(self) -> None:
+        """在不重新请求 Embedding 的前提下，立即同步标题与文件夹元数据到内存索引并落盘."""
+        all_chunks = self.active_seed_chunks() + self.custom_chunks
+        if len(all_chunks) == len(self.retriever.chunks):
+            self.retriever.chunks = list(all_chunks)
+        self.save_persisted_state()
 
     async def ensure_ready(self) -> None:
         if not self._initialized:
@@ -272,7 +332,7 @@ def _rate_limit_response(request: Request) -> JSONResponse | None:
         policy = (int(_env("LLM_RATE_LIMIT", "20")), 60)
     elif path == "/api/upload" and method in ("POST", "PUT"):
         policy = (int(_env("UPLOAD_RATE_LIMIT", "10")), 60)
-    elif method in ("POST", "PUT", "DELETE") and path.startswith("/api/"):
+    elif method in ("POST", "PUT", "PATCH", "DELETE") and path.startswith("/api/"):
         policy = (int(_env("WRITE_RATE_LIMIT", "40")), 60)
     if policy is None:
         return None
@@ -494,6 +554,7 @@ async def get_status() -> dict:
         "total_chunks": len(runtime.retriever.chunks),
         "text_chunk_count": len(text_chunks),
         "image_chunk_count": len(img_chunks),
+        "folders": runtime.all_folders(),
         "knowledge_items": [
             {
                 "chunk_id": c.chunk_id,
@@ -851,8 +912,114 @@ async def list_uploads() -> dict:
     return {
         "items": items,
         "total": len(items),
+        "folders": runtime.all_folders(),
         "has_deleted_seeds": len(runtime.deleted_seed_doc_ids) > 0,
     }
+
+
+def _apply_doc_meta_update(doc_id: str, new_title: str | None, new_folder: str | None) -> bool:
+    """内部工具：更新单个文档/图像的标题与所属文件夹，返回是否找到目标."""
+    found = False
+    clean_title = new_title.strip() if new_title is not None else None
+    clean_folder = (new_folder.strip() or "未分类") if new_folder is not None else None
+
+    matched_doc_id = doc_id
+    matched_chunk_id: str | None = None
+    for fid, entry in UPLOAD_REGISTRY.items():
+        if doc_id in (entry.get("doc_id"), entry.get("chunk_id"), fid):
+            found = True
+            matched_doc_id = entry.get("doc_id") or doc_id
+            matched_chunk_id = entry.get("chunk_id")
+            if clean_title:
+                entry["filename"] = clean_title
+            if clean_folder is not None:
+                entry["category"] = clean_folder
+            entry["updated_at"] = time.time()
+            break
+
+    for c in runtime.custom_chunks:
+        if c.doc_id == matched_doc_id or c.chunk_id == doc_id or (matched_chunk_id and c.chunk_id == matched_chunk_id):
+            found = True
+            if clean_title:
+                c.title = clean_title
+            if clean_folder is not None:
+                c.metadata["category"] = clean_folder
+
+    seed_ids = {c.doc_id for c in build_seed_chunks(runtime.chunker) if c.doc_id not in runtime.deleted_seed_doc_ids}
+    if matched_doc_id in seed_ids:
+        found = True
+        ov = runtime.seed_overrides.setdefault(matched_doc_id, {})
+        if clean_title:
+            ov["title"] = clean_title
+        if clean_folder is not None:
+            ov["folder"] = clean_folder
+
+    if found and clean_folder and clean_folder not in runtime.folders:
+        runtime.folders.append(clean_folder)
+    return found
+
+
+@app.patch("/api/documents/{doc_id}")
+async def update_document_meta(doc_id: str, req: DocumentMetaUpdateRequest) -> dict:
+    """重命名知识库文档/图像，或将其划分到指定文件夹."""
+    await runtime.ensure_ready()
+    if req.title is None and req.folder is None:
+        raise HTTPException(status_code=400, detail="请至少提供新名称或目标文件夹")
+    if not _apply_doc_meta_update(doc_id, req.title, req.folder):
+        raise HTTPException(status_code=404, detail="文档不存在或已被删除")
+    runtime.sync_metadata_fast()
+    return {"ok": True, "doc_id": doc_id, "folders": runtime.all_folders()}
+
+
+@app.post("/api/documents/batch-folder")
+async def batch_assign_folder(req: BatchFolderRequest) -> dict:
+    """将多条知识库数据一键划分到同一个文件夹."""
+    await runtime.ensure_ready()
+    folder = req.folder.strip() or "未分类"
+    updated = 0
+    for did in req.doc_ids:
+        if _apply_doc_meta_update(did, None, folder):
+            updated += 1
+    if updated == 0:
+        raise HTTPException(status_code=404, detail="未找到任何可更新的文档")
+    if folder not in runtime.folders:
+        runtime.folders.append(folder)
+    runtime.sync_metadata_fast()
+    return {"ok": True, "updated": updated, "folder": folder, "folders": runtime.all_folders()}
+
+
+@app.post("/api/folders")
+async def create_folder(req: FolderCreateRequest) -> dict:
+    """新建一个知识库文件夹."""
+    await runtime.ensure_ready()
+    name = req.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="文件夹名称不能为空")
+    if name not in runtime.folders:
+        runtime.folders.append(name)
+        runtime.save_persisted_state()
+    return {"ok": True, "folder": name, "folders": runtime.all_folders()}
+
+
+@app.delete("/api/folders/{folder_name}")
+async def delete_folder(folder_name: str) -> dict:
+    """删除文件夹（仅取消分组，不会删除里面的文档，原文档归入「未分类」."""
+    await runtime.ensure_ready()
+    target = folder_name.strip()
+    if not target or target == "未分类":
+        raise HTTPException(status_code=400, detail="无法删除默认分组")
+    runtime.folders = [f for f in runtime.folders if f != target]
+    for entry in UPLOAD_REGISTRY.values():
+        if (entry.get("category") or "").strip() == target:
+            entry["category"] = "未分类"
+    for c in runtime.custom_chunks:
+        if str((c.metadata or {}).get("category") or "").strip() == target:
+            c.metadata["category"] = "未分类"
+    for ov in runtime.seed_overrides.values():
+        if ov.get("folder") == target:
+            ov["folder"] = "未分类"
+    runtime.sync_metadata_fast()
+    return {"ok": True, "folders": runtime.all_folders()}
 
 
 @app.get("/api/documents/{doc_id}")
@@ -1119,6 +1286,7 @@ async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
                 query=effective_query,
                 retrieval_mode=req.retrieval_mode,
                 report_style=req.report_style,
+                folder=req.folder.strip() or None,
                 tracer=tracer,
             ):
                 final_state = state

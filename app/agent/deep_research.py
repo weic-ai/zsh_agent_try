@@ -33,6 +33,7 @@ class ResearchState:
     query: str
     retrieval_mode: str = "hybrid"  # "hybrid" | "bm25" | "vector"
     report_style: str = "concise"  # "concise"(精简) | "audit"(审计) | "full"(全量)
+    folder: str | None = None
     max_iterations: int = 2
     sub_queries: list[str] = field(default_factory=list)
     pending_queries: list[str] = field(default_factory=list)
@@ -135,12 +136,14 @@ class DeepResearchAgent:
         text_top_k = 15 if is_full else (4 if state.report_style == "audit" else 3)
         img_top_k = 20 if is_full else (6 if state.report_style == "audit" else 4)
 
+        folder_filter = {"category": state.folder} if state.folder else None
         text_tasks = [
             self.retriever.retrieve(
                 query=q,
                 top_k=text_top_k,
                 mode=state.retrieval_mode,
                 modality="text",
+                metadata_filters=folder_filter,
                 tracer=tracer,
             )
             for q in unique_queries
@@ -150,6 +153,7 @@ class DeepResearchAgent:
             top_k=img_top_k,
             mode=state.retrieval_mode,
             modality="image",
+            metadata_filters=folder_filter,
             tracer=tracer,
         )
 
@@ -422,12 +426,14 @@ class DeepResearchAgent:
         query: str,
         retrieval_mode: str = "hybrid",
         report_style: str = "concise",
+        folder: str | None = None,
         tracer: TraceCollector | None = None,
     ) -> ResearchState:
         state = ResearchState(
             query=query,
             retrieval_mode=retrieval_mode,
             report_style=report_style,
+            folder=folder or None,
             max_iterations=self.max_iterations,
         )
         return await self.graph.run(state, tracer=tracer)
@@ -437,12 +443,14 @@ class DeepResearchAgent:
         query: str,
         retrieval_mode: str = "hybrid",
         report_style: str = "concise",
+        folder: str | None = None,
         tracer: TraceCollector | None = None,
     ) -> AsyncIterator[tuple[GraphStepEvent, ResearchState]]:
         state = ResearchState(
             query=query,
             retrieval_mode=retrieval_mode,
             report_style=report_style,
+            folder=folder or None,
             max_iterations=self.max_iterations,
         )
         async for ev in self.graph.run_stream(state, tracer=tracer):
