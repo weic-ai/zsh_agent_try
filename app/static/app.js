@@ -2,9 +2,24 @@ const NODES = ["planner", "executor", "critic", "reporter"];
 
 let currentAgentMode = localStorage.getItem("lumina-workspace-mode") === "research" ? "research" : "chat";
 let currentReportStyle = localStorage.getItem("lumina-report-style") || localStorage.getItem("deepsight-report-style") || "concise";
-let chatHistory = []; // [{ role: "user"|"assistant", content: "..." }]
+let chatHistory = []; // [{ id, role: "user"|"assistant", content: "...", quoteExcerpt?: "..." }]
 let currentSessionId = null;
 let allowKeyUpdate = true;
+let isStreaming = false;
+let activeFollowUp = null; // { msgId, excerpt, fullText }
+
+function makeMsgId() {
+  return `m-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function normalizeChatMessage(m) {
+  return {
+    id: m && m.id ? String(m.id) : makeMsgId(),
+    role: m && m.role === "user" ? "user" : "assistant",
+    content: String((m && m.content) || ""),
+    ...(m && m.quoteExcerpt ? { quoteExcerpt: String(m.quoteExcerpt) } : {}),
+  };
+}
 
 async function apiFetch(url, options = {}) {
   const res = await fetch(url, { credentials: "same-origin", ...options });
@@ -164,8 +179,17 @@ function formatSessionTime(ts) {
 }
 
 function persistCurrentSession() {
-  if (!chatHistory.length) return;
   const sessions = readSessions();
+  if (!chatHistory.length) {
+    if (currentSessionId) {
+      const next = sessions.filter((s) => s.id !== currentSessionId);
+      writeSessions(next);
+      currentSessionId = null;
+      localStorage.removeItem(ACTIVE_SESSION_KEY);
+      renderSessionList();
+    }
+    return;
+  }
   const firstUser = chatHistory.find((m) => m.role === "user");
   const title = (firstUser ? firstUser.content : "新会话").replace(/\s+/g, " ").trim().slice(0, 22) || "新会话";
   if (!currentSessionId) {
@@ -175,7 +199,12 @@ function persistCurrentSession() {
     id: currentSessionId,
     title,
     updatedAt: Date.now(),
-    messages: chatHistory.map((m) => ({ role: m.role, content: m.content })),
+    messages: chatHistory.map((m) => ({
+      id: m.id || makeMsgId(),
+      role: m.role,
+      content: m.content,
+      ...(m.quoteExcerpt ? { quoteExcerpt: m.quoteExcerpt } : {}),
+    })),
   };
   const idx = sessions.findIndex((s) => s.id === currentSessionId);
   if (idx >= 0) sessions[idx] = record;
@@ -214,15 +243,152 @@ function renderSessionList() {
   }).join("");
 }
 
-function appendAssistantBubble(text) {
+function stripMarkdownForExcerpt(md, maxLen = 58) {
+  const plain = String(md || "")
+    .replace(/```[\s\S]*?```/g, " [代码] ")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, " [图片] ")
+    .replace(/\[((?:DOC|IMG|USR)-[A-Za-z0-9_#-]+)\]/g, "")
+    .replace(/[#>*_`~|]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (plain.length <= maxLen) return plain || "该条回复";
+  return `${plain.slice(0, maxLen)}…`;
+}
+
+async function copyTextToClipboard(text) {
+  const val = String(text || "");
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(val);
+      return true;
+    } catch (_) {}
+  }
+  const ta = document.createElement("textarea");
+  ta.value = val;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch (_) {
+    ok = false;
+  }
+  document.body.removeChild(ta);
+  return ok;
+}
+
+const FOLLOWUP_QUICK_PROMPTS = [
+  "展开详细说明",
+  "举个具体例子",
+  "提炼核心要点",
+  "还有哪些注意事项",
+];
+
+function syncFollowUpButtonStates() {
+  if (!elChatStream) return;
+  const activeId = activeFollowUp ? activeFollowUp.msgId : "";
+  elChatStream.querySelectorAll('.msg-action-btn[data-msg-action="followup"]').forEach((btn) => {
+    const row = btn.closest(".msg-row.assistant");
+    btn.classList.toggle("is-active", Boolean(activeId && row && row.dataset.msgId === activeId));
+  });
+}
+
+function renderFollowUpBar() {
+  if (!elFollowUpBar) return;
+  if (!activeFollowUp) {
+    elFollowUpBar.classList.add("hidden");
+    elFollowUpBar.innerHTML = "";
+    syncFollowUpButtonStates();
+    return;
+  }
+  elFollowUpBar.classList.remove("hidden");
+  elFollowUpBar.innerHTML = `
+    <div class="followup-top">
+      <div class="followup-ref">
+        <span class="followup-badge">↳ 追问回复</span>
+        <span class="followup-excerpt" title="${escapeHtml(activeFollowUp.excerpt)}">「${escapeHtml(activeFollowUp.excerpt)}」</span>
+      </div>
+      <button class="followup-close" type="button" data-followup-clear="1" title="取消追问" aria-label="取消追问">✕</button>
+    </div>
+    <div class="followup-chips">
+      ${FOLLOWUP_QUICK_PROMPTS.map(
+        (p) => `<button class="followup-chip" type="button" data-followup-quick="${escapeHtml(p)}">${escapeHtml(p)}</button>`
+      ).join("")}
+    </div>
+  `;
+  syncFollowUpButtonStates();
+}
+
+function setFollowUp(msgId, fullText) {
+  const excerpt = stripMarkdownForExcerpt(fullText);
+  activeFollowUp = {
+    msgId: msgId || "",
+    excerpt,
+    fullText: String(fullText || ""),
+  };
+  renderFollowUpBar();
+  if (elQueryInput) {
+    elQueryInput.focus();
+  }
+}
+
+function clearFollowUp() {
+  if (!activeFollowUp) return;
+  activeFollowUp = null;
+  renderFollowUpBar();
+}
+
+function buildAssistantActionsHtml({ isError = false } = {}) {
+  const iconCopy = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
+  const iconFollowUp = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>`;
+  const iconRegen = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>`;
+  const iconDelete = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`;
+
+  if (isError) {
+    return `
+      <button class="msg-action-btn" type="button" data-msg-action="regenerate" title="重新发送该问题">${iconRegen}<span>重试</span></button>
+      <button class="msg-action-btn is-danger" type="button" data-msg-action="delete" title="删除这条报错消息">${iconDelete}<span>删除</span></button>
+    `;
+  }
+  return `
+    <button class="msg-action-btn" type="button" data-msg-action="copy" title="复制回复内容">${iconCopy}<span>复制</span></button>
+    <button class="msg-action-btn" type="button" data-msg-action="followup" title="针对这条回复继续追问">${iconFollowUp}<span>追问</span></button>
+    <button class="msg-action-btn" type="button" data-msg-action="regenerate" title="重新生成该回复">${iconRegen}<span>重新生成</span></button>
+    <button class="msg-action-btn is-danger" type="button" data-msg-action="delete" title="删除这条回复">${iconDelete}<span>删除</span></button>
+  `;
+}
+
+function attachAssistantActions(row, { msgId = "", content = "", retryQuery = "", isError = false } = {}) {
+  if (!row) return;
+  row.dataset.msgId = msgId || "";
+  row.dataset.rawContent = content || "";
+  if (retryQuery) row.dataset.retryQuery = retryQuery;
+  row.dataset.isError = isError ? "1" : "0";
+
+  let actionsEl = row.querySelector(".msg-actions");
+  if (!actionsEl) {
+    actionsEl = document.createElement("div");
+    actionsEl.className = "msg-actions";
+    row.appendChild(actionsEl);
+  }
+  actionsEl.innerHTML = buildAssistantActionsHtml({ isError });
+  syncFollowUpButtonStates();
+}
+
+function appendAssistantBubble(text, msgId = "") {
   const row = document.createElement("div");
   row.className = "msg-row assistant";
   row.innerHTML = `
     <div class="msg-meta">Lumina Agent</div>
     <div class="msg-bubble md-content">${renderMarkdown(text)}</div>
   `;
+  attachAssistantActions(row, { msgId, content: text });
   elChatStream.appendChild(row);
   syncEmptyState();
+  return row;
 }
 
 function showWelcome() {
@@ -242,12 +408,13 @@ function resetEvidencePanel() {
 function loadSession(id) {
   const session = readSessions().find((s) => s.id === id);
   if (!session) return;
+  clearFollowUp();
   currentSessionId = id;
-  chatHistory = session.messages.map((m) => ({ role: m.role, content: m.content }));
+  chatHistory = session.messages.map((m) => normalizeChatMessage(m));
   elChatStream.innerHTML = "";
   for (const msg of chatHistory) {
-    if (msg.role === "user") appendUserBubble(msg.content);
-    else appendAssistantBubble(msg.content);
+    if (msg.role === "user") appendUserBubble(msg.content, [], [], msg.quoteExcerpt || "", msg.id);
+    else appendAssistantBubble(msg.content, msg.id);
   }
   if (!chatHistory.length) showWelcome();
   updateMemoryCounter();
@@ -260,6 +427,7 @@ function loadSession(id) {
 
 function startNewSession() {
   persistCurrentSession();
+  clearFollowUp();
   currentSessionId = null;
   chatHistory = [];
   localStorage.removeItem(ACTIVE_SESSION_KEY);
@@ -276,6 +444,7 @@ function deleteSession(id) {
   const sessions = readSessions().filter((s) => s.id !== id);
   writeSessions(sessions);
   if (currentSessionId === id) {
+    clearFollowUp();
     currentSessionId = null;
     chatHistory = [];
     localStorage.removeItem(ACTIVE_SESSION_KEY);
@@ -448,7 +617,7 @@ function renderMarkdown(md) {
 }
 
 function updateMemoryCounter() {
-  const turns = Math.floor(chatHistory.length / 2);
+  const turns = chatHistory.filter((m) => m.role === "assistant").length;
   if (elMemoryTag) {
     elMemoryTag.textContent = `记忆 ${turns} 轮`;
     elMemoryTag.classList.toggle("hidden", turns === 0);
@@ -533,9 +702,13 @@ function renderEvidences(textEvs, imgEvs) {
   }
 }
 
-function appendUserBubble(text, images = [], docNames = []) {
+function appendUserBubble(text, images = [], docNames = [], quoteExcerpt = "", msgId = "") {
   const row = document.createElement("div");
   row.className = "msg-row user";
+  if (msgId) row.dataset.msgId = msgId;
+  const quoteHtml = quoteExcerpt
+    ? `<div class="msg-quote-ref" title="${escapeHtml(quoteExcerpt)}"><span>↳ 追问</span><span class="msg-quote-ref-text">「${escapeHtml(quoteExcerpt)}」</span></div>`
+    : "";
   const imgs = images.length
     ? `<div class="msg-images">${images.map((u) => `<img src="${escapeHtml(u)}" />`).join("")}</div>`
     : "";
@@ -547,6 +720,7 @@ function appendUserBubble(text, images = [], docNames = []) {
     : "";
   row.innerHTML = `
     <div class="msg-meta">你</div>
+    ${quoteHtml}
     ${imgs}
     ${docs}
     ${bubble}
@@ -554,11 +728,13 @@ function appendUserBubble(text, images = [], docNames = []) {
   elChatStream.appendChild(row);
   syncEmptyState();
   elChatStream.scrollTop = elChatStream.scrollHeight;
+  return row;
 }
 
 // ---------------- 附件上传：点击 / 拖拽 / 粘贴 ----------------
 let pendingAttachments = []; // [{file_id, kind, url, filename, ingested}]
 const elAttachBar = document.getElementById("attachBar");
+const elFollowUpBar = document.getElementById("followUpBar");
 const elFileInput = document.getElementById("fileInput");
 const elDropZone = document.getElementById("dropZone");
 
@@ -704,36 +880,33 @@ function createAssistantPlaceholder() {
   return { row, meta, bubble };
 }
 
-async function sendMessage() {
-  const query = elQueryInput.value.trim();
-  if (pendingAttachments.some((a) => a.uploading)) {
-    alert("附件还在上传中，请稍等");
-    return;
-  }
-  const imageAtts = pendingAttachments.filter((a) => a.kind === "image" && a.file_id);
-  const docAtts = pendingAttachments.filter((a) => a.kind === "document" && a.file_id);
-  if (!query && !imageAtts.length && !docAtts.length) {
-    elQueryInput.focus();
-    return;
-  }
+function serializeHistoryForApi(slice) {
+  return (slice || []).map((m) => ({ role: m.role, content: m.content }));
+}
 
-  elQueryInput.value = "";
-  autoResizeTextarea();
-  resetDagUI();
-  const attachmentIds = [...imageAtts, ...docAtts].map((a) => a.file_id);
-  const historyUserLabel = query || `[发送附件: ${[...imageAtts, ...docAtts].map((a) => a.filename).join(", ")}]`;
-  const forceMode = docAtts.length ? "research" : currentAgentMode;
-  if (forceMode === "research" && currentAgentMode !== "research") {
-    setWorkspaceMode("research");
-  }
-  appendUserBubble(
-    query,
-    imageAtts.map((a) => a.url),
-    docAtts.map((a) => a.filename)
-  );
-  pendingAttachments = [];
-  renderAttachBar();
+async function runAgentRequest({
+  apiQuery,
+  historyUserLabel,
+  forceMode,
+  attachmentIds = [],
+  historySlice = null,
+  skipPushUser = false,
+  quoteExcerpt = "",
+  userMsgId = "",
+}) {
+  if (isStreaming) return;
+  isStreaming = true;
   const assistantUI = createAssistantPlaceholder();
+  const payloadHistory = serializeHistoryForApi(
+    historySlice !== null ? historySlice : chatHistory.slice(-12)
+  );
+  const reqCtx = {
+    historyUserLabel,
+    apiQuery,
+    skipPushUser,
+    quoteExcerpt,
+    userMsgId,
+  };
 
   elBtnRun.disabled = true;
   elBtnRun.classList.add("loading");
@@ -743,13 +916,13 @@ async function sendMessage() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        query,
+        query: apiQuery,
         agent_mode: forceMode,
         retrieval_mode: "hybrid",
         report_style: currentReportStyle,
         folder: elResearchFolderSelect ? elResearchFolderSelect.value : "",
         max_iterations: 2,
-        history: chatHistory.slice(-12),
+        history: payloadHistory,
         attachments: attachmentIds,
       }),
     });
@@ -769,19 +942,101 @@ async function sendMessage() {
         const line = block.trim();
         if (!line.startsWith("data:")) continue;
         const payload = JSON.parse(line.slice(5).trim());
-        handleStreamEvent(payload, historyUserLabel, assistantUI);
+        handleStreamEvent(payload, reqCtx, assistantUI);
       }
     }
   } catch (err) {
     assistantUI.bubble.innerHTML = `<span class="muted-text">请求异常: ${escapeHtml(err.message)}</span>`;
+    attachAssistantActions(assistantUI.row, {
+      retryQuery: historyUserLabel,
+      isError: true,
+    });
   } finally {
+    isStreaming = false;
     elBtnRun.disabled = false;
     elBtnRun.classList.remove("loading");
     elChatStream.scrollTop = elChatStream.scrollHeight;
   }
 }
 
-function handleStreamEvent(ev, userQuery, ui) {
+async function sendMessage() {
+  if (isStreaming) return;
+  const query = elQueryInput.value.trim();
+  if (pendingAttachments.some((a) => a.uploading)) {
+    alert("附件还在上传中，请稍等");
+    return;
+  }
+  const imageAtts = pendingAttachments.filter((a) => a.kind === "image" && a.file_id);
+  const docAtts = pendingAttachments.filter((a) => a.kind === "document" && a.file_id);
+  if (!query && !imageAtts.length && !docAtts.length) {
+    elQueryInput.focus();
+    return;
+  }
+
+  const followUpSnap = activeFollowUp ? { ...activeFollowUp } : null;
+  clearFollowUp();
+
+  elQueryInput.value = "";
+  autoResizeTextarea();
+  resetDagUI();
+  const attachmentIds = [...imageAtts, ...docAtts].map((a) => a.file_id);
+  const historyUserLabel = query || `[发送附件: ${[...imageAtts, ...docAtts].map((a) => a.filename).join(", ")}]`;
+  const quoteExcerpt = followUpSnap ? followUpSnap.excerpt : "";
+  const apiQuery = followUpSnap
+    ? `【针对上文回复的追问】\n参考回复片段：\n${followUpSnap.fullText.slice(0, 650)}\n\n用户追问：${query || historyUserLabel}`
+    : query;
+
+  const forceMode = docAtts.length ? "research" : currentAgentMode;
+  if (forceMode === "research" && currentAgentMode !== "research") {
+    setWorkspaceMode("research");
+  }
+  const userMsgId = makeMsgId();
+  appendUserBubble(
+    query,
+    imageAtts.map((a) => a.url),
+    docAtts.map((a) => a.filename),
+    quoteExcerpt,
+    userMsgId
+  );
+  pendingAttachments = [];
+  renderAttachBar();
+
+  await runAgentRequest({
+    apiQuery,
+    historyUserLabel,
+    forceMode,
+    attachmentIds,
+    quoteExcerpt,
+    userMsgId,
+  });
+}
+
+function finalizeAssistantReply(ui, reqCtx, replyMarkdown) {
+  const assistantMsgId = makeMsgId();
+  if (!reqCtx.skipPushUser) {
+    chatHistory.push({
+      id: reqCtx.userMsgId || makeMsgId(),
+      role: "user",
+      content: reqCtx.historyUserLabel,
+      ...(reqCtx.quoteExcerpt ? { quoteExcerpt: reqCtx.quoteExcerpt } : {}),
+    });
+  }
+  chatHistory.push({
+    id: assistantMsgId,
+    role: "assistant",
+    content: replyMarkdown,
+  });
+  attachAssistantActions(ui.row, {
+    msgId: assistantMsgId,
+    content: replyMarkdown,
+    retryQuery: reqCtx.historyUserLabel,
+    isError: false,
+  });
+  updateMemoryCounter();
+  persistCurrentSession();
+}
+
+function handleStreamEvent(ev, reqCtx, ui) {
   if (ev.type === "route_decision") {
     elGraphStatusText.textContent = ev.reason;
     if (ev.route === "chat") {
@@ -798,11 +1053,7 @@ function handleStreamEvent(ev, userQuery, ui) {
     const routeLabel = ev.route === "vision" ? "👁 多模态视觉理解" : "💬 对话模式";
     ui.meta.innerHTML = `<span class="route-tag chat">${routeLabel}</span>${toolsHtml}`;
     ui.bubble.innerHTML = renderMarkdown(ev.reply_markdown);
-
-    chatHistory.push({ role: "user", content: userQuery });
-    chatHistory.push({ role: "assistant", content: ev.reply_markdown });
-    updateMemoryCounter();
-    persistCurrentSession();
+    finalizeAssistantReply(ui, reqCtx, ev.reply_markdown);
   } else if (ev.type === "node_start") {
     const nodeEl = document.getElementById(`node-${ev.node}`);
     if (nodeEl) {
@@ -843,14 +1094,166 @@ function handleStreamEvent(ev, userQuery, ui) {
     `;
     ui.bubble.innerHTML = renderMarkdown(ev.report_markdown);
     renderEvidences(ev.text_evidences || [], ev.image_evidences || []);
-
-    chatHistory.push({ role: "user", content: userQuery });
-    chatHistory.push({ role: "assistant", content: ev.report_markdown });
-    updateMemoryCounter();
-    persistCurrentSession();
+    finalizeAssistantReply(ui, reqCtx, ev.report_markdown);
   } else if (ev.type === "error") {
     ui.bubble.innerHTML = `<span class="muted-text">服务端报错：${escapeHtml(ev.message)}</span>`;
+    attachAssistantActions(ui.row, {
+      retryQuery: reqCtx.historyUserLabel,
+      isError: true,
+    });
   }
+}
+
+function deleteAssistantReply(row) {
+  if (!row || isStreaming) return;
+  const msgId = row.dataset.msgId || "";
+  if (activeFollowUp && msgId && activeFollowUp.msgId === msgId) {
+    clearFollowUp();
+  }
+  if (msgId) {
+    const idx = chatHistory.findIndex((m) => m.id === msgId);
+    if (idx >= 0) {
+      chatHistory.splice(idx, 1);
+    }
+  }
+  row.remove();
+  updateMemoryCounter();
+  persistCurrentSession();
+  if (!elChatStream.querySelectorAll(".msg-row").length) {
+    showWelcome();
+  } else {
+    syncEmptyState();
+  }
+}
+
+async function regenerateAssistantReply(row) {
+  if (!row || isStreaming) return;
+  const msgId = row.dataset.msgId || "";
+  const isError = row.dataset.isError === "1";
+
+  if (isError || !msgId) {
+    const retryQuery = (row.dataset.retryQuery || "").trim();
+    if (!retryQuery) return;
+    row.remove();
+    resetDagUI();
+    await runAgentRequest({
+      apiQuery: retryQuery,
+      historyUserLabel: retryQuery,
+      forceMode: currentAgentMode,
+      historySlice: chatHistory.slice(-12),
+      skipPushUser: false,
+    });
+    return;
+  }
+
+  const idx = chatHistory.findIndex((m) => m.id === msgId);
+  if (idx < 0) return;
+
+  let userIdx = -1;
+  for (let i = idx - 1; i >= 0; i -= 1) {
+    if (chatHistory[i].role === "user") {
+      userIdx = i;
+      break;
+    }
+  }
+  const targetQuery = userIdx >= 0 ? chatHistory[userIdx].content : (row.dataset.retryQuery || "");
+  if (!targetQuery) return;
+
+  if (activeFollowUp && activeFollowUp.msgId === msgId) {
+    clearFollowUp();
+  }
+
+  const isLatestAssistant = idx === chatHistory.length - 1;
+  if (isLatestAssistant && userIdx >= 0) {
+    const priorHistory = chatHistory.slice(0, userIdx).slice(-12);
+    chatHistory.splice(idx, 1);
+    row.remove();
+    updateMemoryCounter();
+    persistCurrentSession();
+    resetDagUI();
+    await runAgentRequest({
+      apiQuery: targetQuery,
+      historyUserLabel: targetQuery,
+      forceMode: currentAgentMode,
+      historySlice: priorHistory,
+      skipPushUser: true,
+    });
+  } else {
+    resetDagUI();
+    const newUserId = makeMsgId();
+    appendUserBubble(targetQuery, [], [], "", newUserId);
+    await runAgentRequest({
+      apiQuery: targetQuery,
+      historyUserLabel: targetQuery,
+      forceMode: currentAgentMode,
+      historySlice: chatHistory.slice(-12),
+      skipPushUser: false,
+      userMsgId: newUserId,
+    });
+  }
+}
+
+// Agent 回复下方操作栏事件委托（复制 / 追问 / 重新生成 / 删除）
+elChatStream.addEventListener("click", async (e) => {
+  const btn = e.target.closest("[data-msg-action]");
+  if (!btn) return;
+  const row = btn.closest(".msg-row.assistant");
+  if (!row) return;
+  const action = btn.getAttribute("data-msg-action");
+
+  if (action === "copy") {
+    const raw = row.dataset.rawContent || row.querySelector(".msg-bubble")?.innerText || "";
+    const ok = await copyTextToClipboard(raw);
+    if (ok) {
+      const origHtml = btn.innerHTML;
+      btn.classList.add("is-copied");
+      btn.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span>已复制</span>`;
+      setTimeout(() => {
+        btn.classList.remove("is-copied");
+        btn.innerHTML = origHtml;
+      }, 1800);
+    }
+    return;
+  }
+
+  if (action === "followup") {
+    const msgId = row.dataset.msgId || "";
+    if (activeFollowUp && msgId && activeFollowUp.msgId === msgId) {
+      clearFollowUp();
+      return;
+    }
+    const raw = row.dataset.rawContent || row.querySelector(".msg-bubble")?.innerText || "";
+    setFollowUp(msgId, raw);
+    return;
+  }
+
+  if (action === "regenerate") {
+    await regenerateAssistantReply(row);
+    return;
+  }
+
+  if (action === "delete") {
+    deleteAssistantReply(row);
+  }
+});
+
+// 输入框上方追问条交互（关闭 / 一键快捷追问）
+if (elFollowUpBar) {
+  elFollowUpBar.addEventListener("click", (e) => {
+    if (e.target.closest("[data-followup-clear]")) {
+      clearFollowUp();
+      return;
+    }
+    const chip = e.target.closest("[data-followup-quick]");
+    if (chip && !isStreaming) {
+      const promptText = chip.getAttribute("data-followup-quick") || "";
+      if (promptText && elQueryInput) {
+        elQueryInput.value = promptText;
+        autoResizeTextarea();
+        sendMessage();
+      }
+    }
+  });
 }
 
 // 两种工作模式切换：对话 / 检索资料

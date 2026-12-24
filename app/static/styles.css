@@ -1108,6 +1108,186 @@ body {
   box-shadow: 0 2px 12px rgba(15, 23, 42, 0.03);
 }
 
+/* User message quoted follow-up snippet */
+.msg-quote-ref {
+  max-width: 88%;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 10px;
+  background: rgba(0, 122, 255, 0.08);
+  color: var(--label-2);
+  font-size: var(--text-caption-1);
+  line-height: 1.4;
+}
+
+.msg-quote-ref-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 420px;
+}
+
+/* Assistant reply action bar (复制 / 追问 / 重新生成 / 删除) */
+.msg-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+  padding-left: 2px;
+  opacity: 0.78;
+  transition: opacity var(--dur-fast) ease;
+}
+
+.msg-row.assistant:hover .msg-actions,
+.msg-row.assistant:focus-within .msg-actions,
+.msg-row.assistant:last-child .msg-actions {
+  opacity: 1;
+}
+
+.msg-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--label-2);
+  font-family: var(--font);
+  font-size: var(--text-caption-1);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease, transform var(--dur-fast) ease;
+}
+
+.msg-action-btn svg {
+  flex: 0 0 auto;
+}
+
+.msg-action-btn:hover:not(:disabled) {
+  background: var(--fill-2);
+  color: var(--label);
+}
+
+.msg-action-btn:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.msg-action-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.msg-action-btn.is-copied {
+  color: var(--green-text);
+  background: var(--green-tint);
+}
+
+.msg-action-btn.is-active {
+  color: var(--accent-text);
+  background: var(--accent-tint);
+}
+
+.msg-action-btn.is-danger:hover:not(:disabled) {
+  color: var(--red-text);
+  background: var(--red-tint);
+}
+
+/* Follow-up banner inside composer */
+.followup-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px 10px 9px;
+  border-radius: 14px;
+  background: rgba(0, 122, 255, 0.06);
+  border: 0.5px solid rgba(0, 122, 255, 0.16);
+}
+
+.followup-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.followup-ref {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--text-caption-1);
+  color: var(--label-2);
+}
+
+.followup-badge {
+  flex: 0 0 auto;
+  font-weight: 600;
+  color: var(--accent-text);
+}
+
+.followup-excerpt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--label);
+}
+
+.followup-close {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--label-2);
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.followup-close:hover {
+  background: rgba(15, 23, 42, 0.08);
+  color: var(--label);
+}
+
+.followup-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.followup-chip {
+  height: 24px;
+  padding: 0 10px;
+  border: 0.5px solid rgba(0, 122, 255, 0.22);
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.85);
+  color: var(--accent-text);
+  font-family: var(--font);
+  font-size: var(--text-caption-2);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--dur-fast) ease, border-color var(--dur-fast) ease, transform var(--dur-fast) ease;
+}
+
+.followup-chip:hover {
+  background: var(--accent-tint);
+  border-color: rgba(0, 122, 255, 0.36);
+}
+
+.followup-chip:active {
+  transform: scale(0.96);
+}
+
 /* ================= Form Controls & Buttons ================= */
 select,
 input[type="text"],
