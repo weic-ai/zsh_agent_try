@@ -38,28 +38,6 @@ const elImgCountBadge = document.getElementById("imgCountBadge");
 const elTraceList = document.getElementById("traceList");
 const elTraceSummaryTag = document.getElementById("traceSummaryTag");
 
-// ---------------- 主题切换 ----------------
-const elBtnTheme = document.getElementById("btnTheme");
-
-function applyTheme(theme, persist = true) {
-  document.documentElement.setAttribute("data-theme", theme);
-  document.documentElement.style.colorScheme = theme;
-  if (persist) localStorage.setItem("deepsight-theme", theme);
-  if (elBtnTheme) {
-    elBtnTheme.textContent = theme === "dark" ? "☀️" : "🌙";
-    elBtnTheme.title = theme === "dark" ? "切换到浅色主题" : "切换到深色主题";
-    elBtnTheme.setAttribute("aria-label", elBtnTheme.title);
-  }
-}
-
-if (elBtnTheme) {
-  applyTheme(document.documentElement.getAttribute("data-theme") || "dark", false);
-  elBtnTheme.addEventListener("click", () => {
-    const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
-    applyTheme(next);
-  });
-}
-
 // ---------------- 历史会话管理（localStorage） ----------------
 const SESSION_LIST_KEY = "deepsight-sessions";
 const ACTIVE_SESSION_KEY = "deepsight-active-session";

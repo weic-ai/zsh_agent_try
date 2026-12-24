@@ -4,19 +4,6 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>DeepSight Studio</title>
-  <script>
-    (function () {
-      var saved = localStorage.getItem("deepsight-theme");
-      var forced = new URLSearchParams(location.search).get("theme");
-      if (forced === "light" || forced === "dark") {
-        saved = forced;
-        localStorage.setItem("deepsight-theme", forced);
-      }
-      var theme = saved || (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
-      document.documentElement.setAttribute("data-theme", theme);
-      document.documentElement.style.colorScheme = theme;
-    })();
-  </script>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -29,7 +16,6 @@
       <div id="engineBadge" class="status-pill">连接中…</div>
       <div id="kbBadge" class="kb-pill">知识库 -- 块</div>
       <button id="btnOpenSessions" class="btn btn-toolbar" type="button">历史</button>
-      <button id="btnTheme" class="btn btn-toolbar theme-toggle" type="button" title="切换主题" aria-label="切换主题">☀️</button>
       <button id="btnOpenIngest" class="btn btn-toolbar" type="button">文档管理</button>
       <button id="btnOpenKey" class="btn btn-toolbar" type="button">模型设置</button>
       <button id="btnLock" class="btn btn-toolbar hidden" type="button">退出</button>
