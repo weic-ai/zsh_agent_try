@@ -1329,6 +1329,22 @@ async def update_api_key(req: ApiKeyUpdateRequest) -> dict:
     }
 
 
+def _infer_folder_from_query(query: str, folders: list[str]) -> str | None:
+    """当未手动选定文件夹但提问明确提及某个文件夹名时，自动锁定该文件夹检索."""
+    q = query.strip().lower()
+    if not q:
+        return None
+    candidates = [f for f in folders if f and f != "未分类" and len(f) >= 2]
+    candidates.sort(key=len, reverse=True)
+    matched = [f for f in candidates if f.lower() in q]
+    if len(matched) == 1:
+        return matched[0]
+    for f in matched:
+        if f"{f.lower()}文件夹" in q or f"{f.lower()} 文件夹" in q:
+            return f
+    return None
+
+
 @app.post("/api/agent/stream")
 @app.post("/api/research/stream")
 async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
@@ -1376,12 +1392,19 @@ async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
                 names = "、".join(e.get("filename", "上传文档") for e in doc_entries)
                 effective_query = f"{names} 核心内容要点"
 
+            explicit_folder = req.folder.strip() or None
+            inferred_folder = None if explicit_folder else _infer_folder_from_query(effective_query, runtime.all_folders())
+            target_folder = explicit_folder or inferred_folder
+
             with tracer.start_span("router:intent_classify", kind="node", requested_mode=req.agent_mode):
                 route, route_reason = IntentRouter.decide_route(
                     query=effective_query,
                     retriever=runtime.retriever,
                     requested_mode="research" if (doc_entries and req.agent_mode == "auto") else req.agent_mode,
                 )
+            if route == "research" and target_folder:
+                tag = "已选定" if explicit_folder else "已自动识别并锁定"
+                route_reason = f"{route_reason} · {tag}文件夹「{target_folder}」"
 
             yield f"data: {json.dumps({'type': 'route_decision', 'route': route, 'reason': route_reason}, ensure_ascii=False)}\n\n"
 
@@ -1411,7 +1434,7 @@ async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
                 query=effective_query,
                 retrieval_mode=req.retrieval_mode,
                 report_style=req.report_style,
-                folder=req.folder.strip() or None,
+                folder=target_folder,
                 tracer=tracer,
             ):
                 final_state = state
