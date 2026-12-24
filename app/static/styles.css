@@ -208,13 +208,18 @@ body {
 
 /* ================= Split Workspace Layout (macOS-style) ================= */
 .workspace {
-  max-width: 1440px;
+  max-width: 960px;
   margin: 0 auto;
   padding: var(--space-5) clamp(16px, 2.5vw, 28px) max(var(--space-6), env(safe-area-inset-bottom));
   display: grid;
-  grid-template-columns: minmax(0, 1.72fr) minmax(330px, 390px);
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-5);
   align-items: start;
+}
+
+.workspace.evidence-open {
+  max-width: 1440px;
+  grid-template-columns: minmax(0, 1.68fr) minmax(330px, 390px);
 }
 
 .main-col {
@@ -233,6 +238,20 @@ body {
   max-height: calc(100dvh - 96px);
   overflow-y: auto;
   padding-bottom: var(--space-2);
+}
+
+.evidence-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px var(--space-2) 0;
+}
+
+.evidence-panel-title {
+  font-size: var(--text-footnote);
+  font-weight: 600;
+  color: var(--label-2);
+  letter-spacing: 0.01em;
 }
 
 /* ================= Content Layer Cards (Opaque, No Glass) ================= */
@@ -918,47 +937,6 @@ textarea:focus {
   display: block;
 }
 
-/* Trace Timeline */
-.trace-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.trace-row {
-  display: grid;
-  grid-template-columns: 140px 1fr 62px;
-  align-items: center;
-  gap: var(--space-2);
-  font-size: var(--text-caption-2);
-  font-family: var(--font-mono);
-}
-
-.trace-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--label);
-}
-
-.trace-bar-bg {
-  height: 6px;
-  background: var(--fill-2);
-  border-radius: var(--radius-pill);
-  overflow: hidden;
-}
-
-.trace-bar-fill {
-  height: 100%;
-  background: var(--accent-fill);
-  border-radius: var(--radius-pill);
-}
-
-.trace-ms {
-  text-align: right;
-  color: var(--label-2);
-}
-
 /* ================= Attachments ================= */
 .attach-bar {
   display: flex;
@@ -1365,7 +1343,8 @@ textarea:focus {
 
 /* ================= Responsive Breakpoints ================= */
 @media (max-width: 1080px) {
-  .workspace {
+  .workspace,
+  .workspace.evidence-open {
     grid-template-columns: 1fr;
   }
   .main-col {

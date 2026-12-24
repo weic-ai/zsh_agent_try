@@ -31,12 +31,27 @@ const elGraphStatusText = document.getElementById("graphStatusText");
 const elSubQueryBox = document.getElementById("subQueryBox");
 const elChatStream = document.getElementById("chatStream");
 const elMemoryTag = document.getElementById("memoryTag");
+const elWorkspace = document.getElementById("workspace");
+const elEvidencePanel = document.getElementById("evidencePanel");
+const elBtnToggleEvidence = document.getElementById("btnToggleEvidence");
+const elEvidenceTotalBadge = document.getElementById("evidenceTotalBadge");
+const elImageEvidenceCard = document.getElementById("imageEvidenceCard");
+const elTextEvidenceCard = document.getElementById("textEvidenceCard");
 const elTextEvidenceList = document.getElementById("textEvidenceList");
 const elImageEvidenceList = document.getElementById("imageEvidenceList");
 const elDocCountBadge = document.getElementById("docCountBadge");
 const elImgCountBadge = document.getElementById("imgCountBadge");
-const elTraceList = document.getElementById("traceList");
-const elTraceSummaryTag = document.getElementById("traceSummaryTag");
+let evidenceOpen = false;
+let lastEvidenceCount = 0;
+
+function setEvidenceOpen(open) {
+  evidenceOpen = Boolean(open);
+  if (elEvidencePanel) elEvidencePanel.classList.toggle("hidden", !evidenceOpen);
+  if (elWorkspace) elWorkspace.classList.toggle("evidence-open", evidenceOpen);
+  if (elBtnToggleEvidence) {
+    elBtnToggleEvidence.setAttribute("aria-expanded", evidenceOpen ? "true" : "false");
+  }
+}
 
 // ---------------- 历史会话管理（localStorage） ----------------
 const SESSION_LIST_KEY = "lumina-sessions";
@@ -126,13 +141,17 @@ function showWelcome() {
   elChatStream.innerHTML = `<div class="welcome-box" id="welcomeBox">输入问题，或导入文档开始深度研究。</div>`;
 }
 
-function resetEvidenceAndTrace() {
+function resetEvidencePanel() {
+  lastEvidenceCount = 0;
   elDocCountBadge.textContent = "0";
   elImgCountBadge.textContent = "0";
+  if (elEvidenceTotalBadge) elEvidenceTotalBadge.textContent = "0";
+  if (elBtnToggleEvidence) elBtnToggleEvidence.classList.add("hidden");
+  if (elImageEvidenceCard) elImageEvidenceCard.classList.remove("hidden");
+  if (elTextEvidenceCard) elTextEvidenceCard.classList.remove("hidden");
   elTextEvidenceList.innerHTML = `<div class="empty-small">暂无检索证据</div>`;
   elImageEvidenceList.innerHTML = `<div class="empty-small">暂无图像证据</div>`;
-  elTraceSummaryTag.textContent = "--";
-  elTraceList.innerHTML = "暂无追踪记录";
+  setEvidenceOpen(false);
 }
 
 function loadSession(id) {
@@ -148,7 +167,7 @@ function loadSession(id) {
   if (!chatHistory.length) showWelcome();
   updateMemoryCounter();
   resetDagUI();
-  resetEvidenceAndTrace();
+  resetEvidencePanel();
   localStorage.setItem(ACTIVE_SESSION_KEY, id);
   renderSessionList();
   closeSessionDrawer();
@@ -161,7 +180,7 @@ function startNewSession() {
   localStorage.removeItem(ACTIVE_SESSION_KEY);
   updateMemoryCounter();
   resetDagUI();
-  resetEvidenceAndTrace();
+  resetEvidencePanel();
   showWelcome();
   renderSessionList();
   closeSessionDrawer();
@@ -177,7 +196,7 @@ function deleteSession(id) {
     localStorage.removeItem(ACTIVE_SESSION_KEY);
     updateMemoryCounter();
     resetDagUI();
-    resetEvidenceAndTrace();
+    resetEvidencePanel();
     showWelcome();
   }
   renderSessionList();
@@ -360,8 +379,15 @@ function resetDagUI() {
 }
 
 function renderEvidences(textEvs, imgEvs) {
+  const total = textEvs.length + imgEvs.length;
   elDocCountBadge.textContent = textEvs.length;
   elImgCountBadge.textContent = imgEvs.length;
+  if (elEvidenceTotalBadge) elEvidenceTotalBadge.textContent = total;
+  if (elBtnToggleEvidence) elBtnToggleEvidence.classList.toggle("hidden", total === 0);
+
+  // 仅显示有召回结果的模态卡片；两者都为空时保留空状态占位
+  if (elImageEvidenceCard) elImageEvidenceCard.classList.toggle("hidden", total > 0 && imgEvs.length === 0);
+  if (elTextEvidenceCard) elTextEvidenceCard.classList.toggle("hidden", total > 0 && textEvs.length === 0);
 
   if (!imgEvs.length) {
     elImageEvidenceList.innerHTML = `<div class="empty-small">未召回关联图像资产</div>`;
@@ -395,22 +421,14 @@ function renderEvidences(textEvs, imgEvs) {
       </div>
     `).join("");
   }
-}
 
-function renderTrace(trace) {
-  if (!trace || !trace.timeline) return;
-  elTraceSummaryTag.textContent = `${trace.span_count} Spans · ${trace.total_duration_ms} ms · ${trace.total_tokens} Tokens`;
-  const maxMs = Math.max(1, ...trace.timeline.map((s) => s.duration_ms || 0.1));
-  elTraceList.innerHTML = trace.timeline.map((s) => {
-    const pct = Math.max(6, Math.min(100, Math.round(((s.duration_ms || 0.05) / maxMs) * 100)));
-    return `
-      <div class="trace-row">
-        <span class="trace-name" title="${escapeHtml(s.name)}">${escapeHtml(s.name)}</span>
-        <div class="trace-bar-bg"><div class="trace-bar-fill" style="width:${pct}%"></div></div>
-        <span class="trace-ms">${s.duration_ms}ms</span>
-      </div>
-    `;
-  }).join("");
+  // 当本轮首次召回出证据时自动展开，无证据时保持收起
+  if (total > 0 && lastEvidenceCount === 0) {
+    setEvidenceOpen(true);
+  } else if (total === 0) {
+    setEvidenceOpen(false);
+  }
+  lastEvidenceCount = total;
 }
 
 function appendUserBubble(text, images = [], docNames = []) {
@@ -600,6 +618,7 @@ async function sendMessage() {
 
   elQueryInput.value = "";
   resetDagUI();
+  lastEvidenceCount = 0;
   appendUserBubble(
     query,
     imageAtts.map((a) => a.url),
@@ -674,7 +693,7 @@ function handleStreamEvent(ev, userQuery, ui) {
     const routeLabel = ev.route === "vision" ? "👁 多模态视觉理解" : "💬 日常对话 Agent";
     ui.meta.innerHTML = `<span class="route-tag chat">${routeLabel}</span>${toolsHtml}`;
     ui.bubble.innerHTML = renderMarkdown(ev.reply_markdown);
-    renderTrace(ev.trace);
+    resetEvidencePanel();
 
     chatHistory.push({ role: "user", content: userQuery });
     chatHistory.push({ role: "assistant", content: ev.reply_markdown });
@@ -720,7 +739,6 @@ function handleStreamEvent(ev, userQuery, ui) {
     `;
     ui.bubble.innerHTML = renderMarkdown(ev.report_markdown);
     renderEvidences(ev.text_evidences || [], ev.image_evidences || []);
-    renderTrace(ev.trace);
 
     chatHistory.push({ role: "user", content: userQuery });
     chatHistory.push({ role: "assistant", content: ev.report_markdown });
@@ -782,11 +800,21 @@ document.getElementById("sessionList").addEventListener("click", (e) => {
   if (item) loadSession(item.getAttribute("data-session-id"));
 });
 
-// 点击报告角标高亮右侧证据卡片
+// 证据面板展开 / 收起
+if (elBtnToggleEvidence) {
+  elBtnToggleEvidence.addEventListener("click", () => setEvidenceOpen(!evidenceOpen));
+}
+const elBtnCloseEvidence = document.getElementById("btnCloseEvidence");
+if (elBtnCloseEvidence) {
+  elBtnCloseEvidence.addEventListener("click", () => setEvidenceOpen(false));
+}
+
+// 点击报告角标自动展开并高亮右侧证据卡片
 document.addEventListener("click", (e) => {
   const pill = e.target.closest(".cite-pill");
   if (pill) {
     const cid = pill.getAttribute("data-cid");
+    setEvidenceOpen(true);
     const target = document.getElementById(`ev-${cid}`);
     if (target) {
       target.scrollIntoView({ behavior: "smooth", block: "center" });

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Lumina Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261224b" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261224c" />
 </head>
 <body>
   <header class="topbar">
@@ -22,7 +22,7 @@
     </div>
   </header>
 
-  <main class="workspace">
+  <main class="workspace" id="workspace">
     <section class="main-col">
       <div class="card graph-card">
         <div class="card-header">
@@ -74,6 +74,7 @@
           <span class="card-title">对话</span>
           <div class="header-right">
             <span id="memoryTag" class="muted-text">记忆 0 轮</span>
+            <button id="btnToggleEvidence" class="btn btn-ghost btn-mini hidden" type="button" aria-expanded="false">证据 <span id="evidenceTotalBadge" class="count-tag">0</span></button>
             <button id="btnNewSession" class="btn btn-mini" type="button">新建</button>
           </div>
         </div>
@@ -118,8 +119,13 @@
       </div>
     </section>
 
-    <aside class="side-col">
-      <div class="card">
+    <aside class="side-col hidden" id="evidencePanel" aria-label="检索与图像证据">
+      <div class="evidence-panel-head">
+        <span class="evidence-panel-title">召回证据</span>
+        <button id="btnCloseEvidence" class="close-btn" type="button" title="收起证据面板" aria-label="收起证据面板">✕</button>
+      </div>
+
+      <div class="card" id="imageEvidenceCard">
         <div class="card-header">
           <span class="card-title">图像证据</span>
           <span id="imgCountBadge" class="count-tag">0</span>
@@ -129,23 +135,13 @@
         </div>
       </div>
 
-      <div class="card">
+      <div class="card" id="textEvidenceCard">
         <div class="card-header">
           <span class="card-title">检索证据</span>
           <span id="docCountBadge" class="count-tag">0</span>
         </div>
         <div id="textEvidenceList" class="evidence-list empty-small">
           暂无检索证据
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-header">
-          <span class="card-title">链路追踪</span>
-          <span id="traceSummaryTag" class="muted-text">--</span>
-        </div>
-        <div id="traceList" class="trace-list empty-small">
-          暂无追踪记录
         </div>
       </div>
     </aside>
@@ -226,6 +222,6 @@
     <div class="session-hint">会话保存在本机浏览器，不会跨设备同步。</div>
   </aside>
 
-  <script src="/static/app.js?v=20261224b"></script>
+  <script src="/static/app.js?v=20261224c"></script>
 </body>
 </html>
