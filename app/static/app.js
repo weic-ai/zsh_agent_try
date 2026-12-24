@@ -1079,7 +1079,7 @@ function renderUploadListFiltered() {
 
   box.innerHTML = visible
     .map((it) => {
-      const source = it.type === "file" ? "文件上传" : (it.type === "seed" ? "内置示例" : "文本导入");
+      const kindLabel = it.kind === "image" ? "图片" : "文档";
       const folder = (it.category || "未分类").trim() || "未分类";
       const lookupId = it.doc_id || it.file_id || "";
       const checked = selectedDocIds.has(lookupId) ? " checked" : "";
@@ -1088,7 +1088,7 @@ function renderUploadListFiltered() {
           <input class="doc-check" type="checkbox" data-select-id="${escapeHtml(lookupId)}"${checked} aria-label="选择文档" />
           <div class="upload-item-main">
             <div class="upload-item-name" title="${escapeHtml(it.filename || "")}">${escapeHtml(it.filename || "未命名")}</div>
-            <div class="upload-item-meta">${escapeHtml(folder)} · ${source} · ${Number(it.chunks) || 0} 块</div>
+            <div class="upload-item-meta">${escapeHtml(folder)} · ${kindLabel}</div>
           </div>
           <div class="upload-actions">
             <button class="upload-view-btn" type="button" data-view-id="${escapeHtml(lookupId)}" title="查看内容">查看</button>
@@ -1182,10 +1182,10 @@ async function openDocumentPreview(lookupId) {
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "读取失败");
 
-    const sourceLabel = data.type === "file" ? "文件上传" : (data.type === "seed" ? "内置示例" : "文本导入");
+    const kindLabel = data.kind === "image" ? "图片" : "文档";
     titleEl.textContent = data.title || data.doc_id || "文档预览";
     if (idEl) idEl.textContent = "";
-    metaEl.textContent = `📁 ${data.category || "未分类"} · ${sourceLabel} · 共 ${data.chunk_count || 0} 个知识块`;
+    metaEl.textContent = `${data.category || "未分类"} · ${kindLabel}`;
 
     if (data.url) {
       linkEl.href = data.url;
