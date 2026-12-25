@@ -155,6 +155,7 @@ class EvolutionCreateRequest(BaseModel):
     goal: str = Field(default="", max_length=1200, description="进化需求描述、GitHub 链接或 B站链接")
     sources: list[str] = Field(default_factory=lambda: ["github", "bilibili"], max_length=4)
     forage_online: bool = Field(default=True, description="是否先从 GitHub / B站采集最新灵感")
+    mode_origin: str = Field(default="manual", pattern="^(manual|auto)$")
 
 
 class EvolutionOrganPatchRequest(BaseModel):
@@ -2322,7 +2323,7 @@ async def evolution_create_stream(req: EvolutionCreateRequest, request: Request)
                 llm_client=runtime.llm_client,
                 goal=req.goal,
                 sources=valid_sources,
-                mode_origin="manual",
+                mode_origin=req.mode_origin,
                 forage_online=req.forage_online,
             ):
                 if ev.get("type") == "evo_complete" and isinstance(ev.get("organ"), dict):

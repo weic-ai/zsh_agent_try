@@ -50,7 +50,7 @@ def _fetch_github_readme_excerpt(full_name: str, max_chars: int = 1500) -> str:
         "Accept": "application/vnd.github+json",
     }
     try:
-        data = _http_get_json(url, headers=headers, timeout=7.0)
+        data = _http_get_json(url, headers=headers, timeout=4.5)
         b64 = data.get("content") or ""
         if not b64:
             return ""
@@ -122,7 +122,7 @@ def forage_github_sync(
     )
     results: list[dict[str, str]] = []
     try:
-        payload = _http_get_json(api_url, headers=headers, timeout=8.0)
+        payload = _http_get_json(api_url, headers=headers, timeout=5.0)
         items = payload.get("items") or []
         for idx, it in enumerate(items):
             if not isinstance(it, dict):

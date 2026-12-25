@@ -95,6 +95,8 @@ class AsyncLLMClient:
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
+        enable_thinking: bool = False,
+        max_tokens: int | None = None,
         tracer: TraceCollector | None = None,
     ) -> LLMResponse:
         if tracer is not None:
@@ -104,12 +106,16 @@ class AsyncLLMClient:
                 provider=self.config.provider,
                 msg_count=len(messages),
             ) as span:
-                resp = await self._chat_with_retry(messages, tools)
+                resp = await self._chat_with_retry(
+                    messages, tools, enable_thinking=enable_thinking, max_tokens=max_tokens
+                )
                 span.prompt_tokens = resp.prompt_tokens
                 span.completion_tokens = resp.completion_tokens
                 span.metadata["tool_calls"] = [tc.name for tc in resp.tool_calls]
                 return resp
-        return await self._chat_with_retry(messages, tools)
+        return await self._chat_with_retry(
+            messages, tools, enable_thinking=enable_thinking, max_tokens=max_tokens
+        )
 
     async def chat_stream(
         self,
@@ -119,6 +125,7 @@ class AsyncLLMClient:
         on_reasoning: Callable[[str], Any] | None = None,
         enable_search: bool = False,
         enable_thinking: bool = False,
+        max_tokens: int | None = None,
         tracer: TraceCollector | None = None,
     ) -> LLMResponse:
         """增量流式对话：边生成边通过 on_token / on_reasoning 回调推送增量片段，兼容 Tool Call 聚合、原生联网与深度思考."""
@@ -139,6 +146,7 @@ class AsyncLLMClient:
                     on_reasoning=on_reasoning,
                     enable_search=enable_search,
                     enable_thinking=enable_thinking,
+                    max_tokens=max_tokens,
                 )
                 span.prompt_tokens = resp.prompt_tokens
                 span.completion_tokens = resp.completion_tokens
@@ -152,6 +160,7 @@ class AsyncLLMClient:
             on_reasoning=on_reasoning,
             enable_search=enable_search,
             enable_thinking=enable_thinking,
+            max_tokens=max_tokens,
         )
 
     async def _stream_chat_with_retry(
@@ -163,6 +172,7 @@ class AsyncLLMClient:
         on_reasoning: Callable[[str], Any] | None = None,
         enable_search: bool = False,
         enable_thinking: bool = False,
+        max_tokens: int | None = None,
     ) -> LLMResponse:
         if self.config.provider == "mock":
             resp = await self._mock_chat(messages, tools)
@@ -193,8 +203,11 @@ class AsyncLLMClient:
             payload["stream_options"] = {"include_usage": True}
         if enable_search and self.config.provider == "bailian":
             payload["enable_search"] = True
-        if enable_thinking and self.config.provider == "bailian":
-            payload["enable_thinking"] = True
+        # 百炼 deepseek-v4.1-flash 省略 enable_thinking 时默认开启超长推理链，必须显式传入 True/False
+        if self.config.provider == "bailian" and model_name == self.config.model:
+            payload["enable_thinking"] = bool(enable_thinking)
+        if max_tokens is not None and max_tokens > 0:
+            payload["max_tokens"] = int(max_tokens)
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
@@ -422,6 +435,8 @@ class AsyncLLMClient:
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
+        enable_thinking: bool = False,
+        max_tokens: int | None = None,
     ) -> LLMResponse:
         if self.config.provider == "mock":
             return await self._mock_chat(messages, tools)
@@ -431,6 +446,10 @@ class AsyncLLMClient:
             "messages": messages,
             "temperature": self.config.temperature,
         }
+        if self.config.provider == "bailian":
+            payload["enable_thinking"] = bool(enable_thinking)
+        if max_tokens is not None and max_tokens > 0:
+            payload["max_tokens"] = int(max_tokens)
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"

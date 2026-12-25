@@ -3209,6 +3209,7 @@ input:focus,
 }
 
 .evo-tabs {
+  grid-template-columns: repeat(3, 1fr);
   margin-bottom: 12px;
 }
 

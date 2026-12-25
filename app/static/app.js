@@ -3915,16 +3915,73 @@ if (elBtnSaveEvoAuto) {
 const elBtnEvoAutoRunNow = document.getElementById("btnEvoAutoRunNow");
 if (elBtnEvoAutoRunNow) {
   elBtnEvoAutoRunNow.addEventListener("click", async () => {
+    const autoSteps = document.getElementById("evoAutoLiveSteps");
+    const sources = [];
+    if (document.getElementById("evoSrcGithub")?.checked) sources.push("github");
+    if (document.getElementById("evoSrcBilibili")?.checked) sources.push("bilibili");
+
     elBtnEvoAutoRunNow.disabled = true;
-    elBtnEvoAutoRunNow.textContent = "正在逛社区造草稿…";
+    elBtnEvoAutoRunNow.textContent = "正在觅食生成…";
+    if (autoSteps) {
+      autoSteps.classList.remove("hidden");
+      autoSteps.innerHTML = `<div class="evo-step-line">正在连接 GitHub / B站采集灵感…</div>`;
+    }
     try {
-      const res = await apiFetch("/api/evolution/auto/run-now", { method: "POST" });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      const resp = await apiFetch("/api/evolution/evolve/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          goal: "",
+          sources: sources.length ? sources : ["github", "bilibili"],
+          forage_online: true,
+          mode_origin: "auto",
+        }),
+      });
+      if (!resp.ok || !resp.body) {
+        const errData = await resp.json().catch(() => ({}));
+        throw new Error(errData.detail || `HTTP ${resp.status}`);
+      }
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buf = "";
+      let finishedDraft = null;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const parts = buf.split("\n\n");
+        buf = parts.pop() || "";
+        for (const block of parts) {
+          const line = block.trim();
+          if (!line.startsWith("data:")) continue;
+          const ev = JSON.parse(line.slice(5).trim());
+          if (ev.type === "evo_step" && autoSteps) {
+            const row = document.createElement("div");
+            row.className = "evo-step-line";
+            row.innerHTML = `<strong>[${escapeHtml(String(ev.step || "").toUpperCase())}]</strong><span>${escapeHtml(ev.detail || "")}</span>`;
+            autoSteps.appendChild(row);
+            autoSteps.scrollTop = autoSteps.scrollHeight;
+          } else if (ev.type === "evo_complete") {
+            finishedDraft = ev.organ;
+          } else if (ev.type === "evo_error") {
+            throw new Error(ev.message || "自主觅食未通过沙箱自测");
+          }
+        }
+      }
       await loadEvolutionOverview();
-      switchEvoTab("library");
+      if (finishedDraft) {
+        if (autoSteps) autoSteps.classList.add("hidden");
+        switchEvoTab("library");
+      }
     } catch (err) {
-      alert(err.message || "自主觅食失败");
+      if (autoSteps) {
+        const failRow = document.createElement("div");
+        failRow.className = "evo-step-line";
+        failRow.innerHTML = `<strong>[异常]</strong><span>${escapeHtml(err.message || String(err))}</span>`;
+        autoSteps.appendChild(failRow);
+      } else {
+        alert(err.message || "自主觅食失败");
+      }
     } finally {
       elBtnEvoAutoRunNow.disabled = false;
       elBtnEvoAutoRunNow.textContent = "立即觅食一次";

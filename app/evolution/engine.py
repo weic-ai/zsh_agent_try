@@ -369,7 +369,8 @@ _ARCHITECT_SYSTEM_PROMPT = f"""你是 Lumina 自进化架构师 (Self-Evolving F
 4. `ui_js` 可直接调用预注入的全局对象 `window.Lumina`：
    - `const res = await Lumina.callSkill({{...}})`：调用你刚写的后端 `run(params)` 获取数据；
    - `const st = await Lumina.getState()` / `await Lumina.setState({{...}})`：持久化保存用户在该器官内的小数据；
-   - 也可用浏览器原生 `AudioContext` (Web Audio API 合成白噪音/音效)、`<canvas>`、`<svg>` 实现丰富交互，严禁引用任何外部 CDN。"""
+   - 也可用浏览器原生 `AudioContext` (Web Audio API 合成白噪音/音效)、`<canvas>`、`<svg>` 实现丰富交互，严禁引用任何外部 CDN；
+5. 代码务必精炼高质：`skill_code` 控制在 55 行以内，`ui_html` + `ui_css` + `ui_js` 合计控制在 110 行以内，切勿编写冗长废话注释。"""
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
@@ -838,11 +839,13 @@ class SelfEvolutionEngine:
                 if existing_titles:
                     user_prompt_parts.append(f"【当前已存在的器官（请勿重复）】\n{', '.join(existing_titles)}")
 
-                resp = await llm_client.chat(
+                resp = await llm_client.chat_stream(
                     [
                         {"role": "system", "content": _ARCHITECT_SYSTEM_PROMPT},
                         {"role": "user", "content": "\n\n".join(user_prompt_parts)},
-                    ]
+                    ],
+                    enable_thinking=False,
+                    max_tokens=3200,
                 )
                 total_tokens += resp.prompt_tokens + resp.completion_tokens
                 spec = _extract_json_object(resp.content)
@@ -910,7 +913,11 @@ class SelfEvolutionEngine:
                             ),
                         },
                     ]
-                    fix_resp = await llm_client.chat(fix_prompt)
+                    fix_resp = await llm_client.chat_stream(
+                        fix_prompt,
+                        enable_thinking=False,
+                        max_tokens=3200,
+                    )
                     total_tokens += fix_resp.prompt_tokens + fix_resp.completion_tokens
                     spec = _extract_json_object(fix_resp.content)
 

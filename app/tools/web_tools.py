@@ -396,6 +396,7 @@ def _search_via_bailian(query: str, llm_client: AsyncLLMClient, max_results: int
     payload = {
         "model": cfg.model,
         "temperature": 0.1,
+        "enable_thinking": False,
         "enable_search": True,
         "search_options": {"enable_source": True, "forced_search": True},
         "messages": [
