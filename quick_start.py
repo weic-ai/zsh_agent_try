@@ -134,12 +134,48 @@ async def interactive_playground() -> None:
         print(f"\n[Tracing] 共 {summary['span_count']} 个 Span | 总耗时 {summary['total_duration_ms']} ms | Token {summary['total_tokens']}")
 
 
+def _update_env_keys(updates: dict[str, str | None]) -> None:
+    """仅更新或移除指定配置行，保留 .env 中的访问密码、访客密码与限流配置，并原子替换写入."""
+    env_file = ROOT_DIR / ".env"
+    try:
+        lines = env_file.read_text(encoding="utf-8").splitlines() if env_file.exists() else []
+    except OSError:
+        lines = []
+
+    target_keys = set(updates.keys())
+    kept: list[str] = []
+    for raw in lines:
+        stripped = raw.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            k = stripped.split("=", 1)[0].strip()
+            if k in target_keys:
+                continue
+        kept.append(raw)
+
+    for k, val in updates.items():
+        if val:
+            kept.append(f"{k}={val}")
+
+    payload = "\n".join(kept).rstrip()
+    if payload:
+        payload += "\n"
+    if not payload and not env_file.exists():
+        return
+    tmp_path = env_file.with_name(".env.tmp")
+    tmp_path.write_text(payload, encoding="utf-8")
+    os.replace(tmp_path, env_file)
+    try:
+        os.chmod(env_file, 0o600)
+    except OSError:
+        pass
+
+
 def configure_api_key() -> None:
-    """交互式写入或清空本地 .env 中的 DASHSCOPE_API_KEY."""
+    """交互式写入或清空本地 .env 中的大模型 API Key（保留其他环境配置）."""
     env_file = ROOT_DIR / ".env"
     print("\n--- 配置阿里云百炼 (DashScope) API Key ---")
     print("说明：密钥仅保存在你电脑本地 .env 文件中（.gitignore 已忽略，不会上传 GitHub）。")
-    print("直接按回车取消；输入 clear 可切回免费离线 Mock 模式。")
+    print("直接按回车取消；输入 clear 可切回免费离线 Mock 模式（不会删除已设置的访问密码）。")
     try:
         key = input("请粘贴 sk-... 开头的密钥 > ").strip()
     except EOFError:
@@ -148,16 +184,19 @@ def configure_api_key() -> None:
     if not key:
         print("已取消修改。")
         return
+    if any(ch in key for ch in "\r\n"):
+        print("[错误] 密钥格式包含非法换行符。")
+        return
     if key.lower() == "clear":
-        if env_file.exists():
-            env_file.unlink()
-        os.environ.pop("DASHSCOPE_API_KEY", None)
-        print("[OK] 已清除本地密钥，现已切回免费离线 Mock 模式。")
+        _update_env_keys({"DASHSCOPE_API_KEY": None, "DEEPSEEK_API_KEY": None, "LLM_API_KEY": None})
+        for env_k in ("DASHSCOPE_API_KEY", "DEEPSEEK_API_KEY", "LLM_API_KEY"):
+            os.environ.pop(env_k, None)
+        print("[OK] 已清除本地模型密钥（保留其余配置），现已切回免费离线 Mock 模式。")
         return
 
-    env_file.write_text(f"DASHSCOPE_API_KEY={key}\n", encoding="utf-8")
+    _update_env_keys({"DASHSCOPE_API_KEY": key})
     os.environ["DASHSCOPE_API_KEY"] = key
-    print(f"[OK] 密钥已保存至 {env_file}，已切换为阿里云百炼真实模型模式！")
+    print(f"[OK] 密钥已安全更新至 {env_file}，已切换为阿里云百炼真实模型模式！")
 
 
 async def main_loop() -> None:

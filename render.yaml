@@ -1,8 +1,14 @@
+# 备用容器云部署模板（注：正式生产环境推荐部署于带持久化云盘的阿里云 / Ubuntu systemd 服务器；
+# 若使用 Render 部署并需跨重启保留 SQLite 会话与知识库文件，请使用 starter 及以上实例开启下方 disk 挂载）
 services:
   - type: web
     name: lumina-agent-studio
     runtime: docker
-    plan: free
+    plan: starter
+    disk:
+      name: lumina-data
+      mountPath: /app/data
+      sizeGB: 5
     envVars:
       - key: LUMINA_PUBLIC_DEMO
         value: "1"

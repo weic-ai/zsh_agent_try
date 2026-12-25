@@ -11,6 +11,7 @@ import hmac
 import json
 import logging
 import os
+import secrets
 import time
 import uuid
 from collections import deque
@@ -44,6 +45,7 @@ UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 ACCESS_TOKEN_ENV = "LUMINA_ACCESS_TOKEN"
 SESSION_COOKIE = "lumina_session"
+GUEST_CTX_COOKIE = "lumina_guest_ctx"
 LEGACY_SESSION_COOKIE = "deepsight_session"
 logger = logging.getLogger("lumina.api")
 
@@ -91,6 +93,7 @@ class SessionMessageItem(BaseModel):
 class SessionSaveRequest(BaseModel):
     title: str = Field(default="", max_length=120)
     updatedAt: int | None = Field(default=None)
+    baseRev: int | None = Field(default=None, ge=0)
     messages: list[SessionMessageItem] = Field(default_factory=list, max_length=300)
 
 
@@ -157,6 +160,7 @@ class LuminaRuntime:
         self.retriever = HybridMultimodalRetriever(llm_client=self.llm_client, rrf_k=60)
         self.agent = DeepResearchAgent(llm_client=self.llm_client, retriever=self.retriever)
         self.chat_agent = GeneralChatAgent(llm_client=self.llm_client, retriever=self.retriever)
+        self._rebuild_lock = asyncio.Lock()
         self._initialized = False
 
     def load_persisted_state(self) -> None:
@@ -262,23 +266,36 @@ class LuminaRuntime:
         self.save_persisted_state()
 
     async def ensure_ready(self) -> None:
-        if not self._initialized:
-            self.load_persisted_state()
-            await self.rebuild_index()
-            self._initialized = True
+        if self._initialized:
+            return
+        async with self._rebuild_lock:
+            if not self._initialized:
+                self.load_persisted_state()
+                await self._rebuild_unlocked()
+                self._initialized = True
 
-    async def rebuild_index(self) -> None:
-        self.llm_client = AsyncLLMClient(
+    async def _rebuild_unlocked(self) -> None:
+        """在锁保护下先完整构建新索引与新 Agent 快照，再一次性原子替换引用，确保旧并发请求不受干扰."""
+        new_llm = AsyncLLMClient(
             LLMConfig.from_env(),
             embedding_cache=_embedding_cache(),
         )
-        self.retriever = HybridMultimodalRetriever(llm_client=self.llm_client, rrf_k=60)
-        all_chunks = self.active_seed_chunks() + self.custom_chunks
-        await self.retriever.index_chunks(all_chunks)
-        self.agent = DeepResearchAgent(llm_client=self.llm_client, retriever=self.retriever)
-        self.chat_agent = GeneralChatAgent(llm_client=self.llm_client, retriever=self.retriever)
+        new_retriever = HybridMultimodalRetriever(llm_client=new_llm, rrf_k=60)
+        all_chunks = self.active_seed_chunks() + list(self.custom_chunks)
+        await new_retriever.index_chunks(all_chunks)
+        new_agent = DeepResearchAgent(llm_client=new_llm, retriever=new_retriever)
+        new_chat_agent = GeneralChatAgent(llm_client=new_llm, retriever=new_retriever)
+
+        self.llm_client = new_llm
+        self.retriever = new_retriever
+        self.agent = new_agent
+        self.chat_agent = new_chat_agent
         self.save_persisted_state()
         self._initialized = True
+
+    async def rebuild_index(self) -> None:
+        async with self._rebuild_lock:
+            await self._rebuild_unlocked()
 
 
 # 确保 .env 中的访问令牌/限流配置在读取前已加载（不覆盖已有环境变量）
@@ -316,16 +333,21 @@ class _GuestEphemeralSandbox:
         self.touched_at = time.monotonic()
         self.uploads: dict[str, dict[str, Any]] = {}
         self.chunks: list[DocumentChunk] = []
+        self._lock = asyncio.Lock()
         self.retriever = HybridMultimodalRetriever(llm_client=llm_client, rrf_k=60)
         self.agent = DeepResearchAgent(llm_client=llm_client, retriever=self.retriever)
         self.chat_agent = GeneralChatAgent(llm_client=llm_client, retriever=self.retriever)
 
     async def rebuild(self, llm_client: AsyncLLMClient) -> None:
-        self.touched_at = time.monotonic()
-        self.retriever = HybridMultimodalRetriever(llm_client=llm_client, rrf_k=60)
-        await self.retriever.index_chunks(list(self.chunks))
-        self.agent = DeepResearchAgent(llm_client=llm_client, retriever=self.retriever)
-        self.chat_agent = GeneralChatAgent(llm_client=llm_client, retriever=self.retriever)
+        async with self._lock:
+            self.touched_at = time.monotonic()
+            new_retriever = HybridMultimodalRetriever(llm_client=llm_client, rrf_k=60)
+            await new_retriever.index_chunks(list(self.chunks))
+            new_agent = DeepResearchAgent(llm_client=llm_client, retriever=new_retriever)
+            new_chat_agent = GeneralChatAgent(llm_client=llm_client, retriever=new_retriever)
+            self.retriever = new_retriever
+            self.agent = new_agent
+            self.chat_agent = new_chat_agent
 
 
 _GUEST_SANDBOXES: dict[str, _GuestEphemeralSandbox] = {}
@@ -335,13 +357,44 @@ _GUEST_MAX_FILES_PER_VISIT = 5
 _GUEST_MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 
 
+def _issue_guest_ctx_cookie(guest_tok: str) -> str:
+    nonce = secrets.token_hex(12)
+    sig = hmac.new(guest_tok.encode("utf-8"), f"gctx:{nonce}".encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+    return f"{nonce}.{sig}"
+
+
+def _verify_guest_ctx_cookie(raw_cookie: str, guest_tok: str) -> str:
+    if not raw_cookie or "." not in raw_cookie or not guest_tok:
+        return ""
+    nonce, sig = raw_cookie.split(".", 1)
+    if not nonce or len(nonce) > 40:
+        return ""
+    expected = hmac.new(guest_tok.encode("utf-8"), f"gctx:{nonce}".encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+    return nonce if _secure_compare(sig, expected) else ""
+
+
+def _resolve_guest_sandbox_key(request: Request) -> str:
+    """将服务端签发的 HttpOnly 访客绑定凭证与前端单页生命周期 ID 组合，既保证刷新即清空，又防止跨访客伪造碰撞."""
+    guest_tok = _guest_token()
+    ctx_nonce = _verify_guest_ctx_cookie(request.cookies.get(GUEST_CTX_COOKIE, ""), guest_tok)
+    if not ctx_nonce:
+        host = (request.client.host if request.client else "") or "unknown"
+        ua = request.headers.get("user-agent", "")[:80]
+        ctx_nonce = hashlib.sha256(f"{host}|{ua}".encode("utf-8")).hexdigest()[:16]
+    tab_id = "".join(
+        ch for ch in (request.headers.get("x-guest-ephemeral-id") or "").strip()[:48]
+        if ch.isalnum() or ch in ("-", "_")
+    )
+    return f"{ctx_nonce}:{tab_id}" if tab_id else ""
+
+
 def _get_guest_sandbox(request: Request, create: bool = False) -> _GuestEphemeralSandbox:
     now = time.monotonic()
     for gid, sb in list(_GUEST_SANDBOXES.items()):
         if now - sb.touched_at > _GUEST_TTL_SECONDS:
             _GUEST_SANDBOXES.pop(gid, None)
 
-    gid = (request.headers.get("x-guest-ephemeral-id") or "").strip()[:64]
+    gid = _resolve_guest_sandbox_key(request)
     if not gid or not create:
         existing = _GUEST_SANDBOXES.get(gid) if gid else None
         if existing is not None:
@@ -552,7 +605,7 @@ def _apply_security_headers(response: Response, path: str, https: bool = False) 
     response.headers.setdefault(
         "Content-Security-Policy",
         "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
-        "script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'",
+        "script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'",
     )
     if path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
@@ -571,11 +624,19 @@ async def _read_upload_limited(file: UploadFile) -> bytes:
 
 def _remove_upload_chunks(file_id: str, entry: dict) -> int:
     """移除某个上传文件在全局索引中的切块，返回移除数量."""
-    doc_id = entry.get("doc_id") or f"USR-{file_id[:4].upper()}"
-    chunk_id = entry.get("chunk_id") or f"IMG-U{file_id[:4].upper()}"
+    doc_ids = {
+        entry.get("doc_id") or "",
+        f"USR-{file_id[:8].upper()}",
+        f"USR-{file_id[:4].upper()}",
+    } - {""}
+    chunk_ids = {
+        entry.get("chunk_id") or "",
+        f"IMG-U{file_id[:8].upper()}",
+        f"IMG-U{file_id[:4].upper()}",
+    } - {""}
     before = len(runtime.custom_chunks)
     runtime.custom_chunks = [
-        c for c in runtime.custom_chunks if c.doc_id != doc_id and c.chunk_id != chunk_id
+        c for c in runtime.custom_chunks if c.doc_id not in doc_ids and c.chunk_id not in chunk_ids
     ]
     return before - len(runtime.custom_chunks)
 
@@ -733,6 +794,14 @@ async def auth_login(req: AuthLoginRequest, request: Request) -> Response:
             secure=_is_https(request),
             path="/",
         )
+        response.set_cookie(
+            GUEST_CTX_COOKIE,
+            _issue_guest_ctx_cookie(guest_tok),
+            httponly=True,
+            samesite="lax",
+            secure=_is_https(request),
+            path="/",
+        )
         return response
 
     admin_tok = _access_token()
@@ -758,6 +827,7 @@ async def auth_login(req: AuthLoginRequest, request: Request) -> Response:
 async def auth_logout() -> Response:
     response = JSONResponse({"ok": True})
     response.delete_cookie(SESSION_COOKIE, path="/")
+    response.delete_cookie(GUEST_CTX_COOKIE, path="/")
     response.delete_cookie(LEGACY_SESSION_COOKIE, path="/")
     return response
 
@@ -826,6 +896,7 @@ async def put_chat_session(session_id: str, req: SessionSaveRequest, request: Re
         raw_msgs,
         req.title,
         req.updatedAt,
+        req.baseRev,
     )
     return {"ok": True, "session": saved}
 
@@ -1193,11 +1264,11 @@ async def update_uploaded_file(
         "total_chunks": len(runtime.retriever.chunks),
     }
     if kind == "image":
-        result["chunk_id"] = f"IMG-U{file_id[:4].upper()}"
+        result["chunk_id"] = new_entry["chunk_id"]
         if caption:
             result["caption"] = caption
     else:
-        result["doc_id"] = f"USR-{file_id[:4].upper()}"
+        result["doc_id"] = new_entry["doc_id"]
         result["chars"] = len(text)
     return result
 
@@ -1762,14 +1833,25 @@ async def restore_seed_knowledge(request: Request) -> dict:
     return {"ok": True, "total_chunks": len(runtime.retriever.chunks)}
 
 
+_ALL_PROVIDER_KEY_ENVS = ("DASHSCOPE_API_KEY", "DEEPSEEK_API_KEY", "LLM_API_KEY")
+
+
 def _write_api_key_to_env(key: str | None) -> None:
-    """只更新 DASHSCOPE_API_KEY 行，保留 .env 中的其他配置，并原子写入."""
+    """更新 DASHSCOPE_API_KEY（清空时一并移除所有备用模型 Key 以确保可靠切回离线 Mock），保留其余配置并原子写入."""
     env_path = ROOT_DIR / ".env"
     try:
         lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
     except OSError:
         lines = []
-    kept = [line for line in lines if not line.strip().startswith("DASHSCOPE_API_KEY=")]
+    drop_keys = set(_ALL_PROVIDER_KEY_ENVS) if key is None else {"DASHSCOPE_API_KEY"}
+    kept: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            k_name = stripped.split("=", 1)[0].strip()
+            if k_name in drop_keys:
+                continue
+        kept.append(line)
     if key:
         kept.append(f"DASHSCOPE_API_KEY={key}")
     payload = "\n".join(kept).rstrip()
@@ -1797,7 +1879,8 @@ async def update_api_key(req: ApiKeyUpdateRequest, request: Request) -> dict:
         raise HTTPException(status_code=400, detail="API Key 格式非法")
     if not cleaned or cleaned.lower() == "clear":
         _write_api_key_to_env(None)
-        os.environ.pop("DASHSCOPE_API_KEY", None)
+        for env_k in _ALL_PROVIDER_KEY_ENVS:
+            os.environ.pop(env_k, None)
     else:
         _write_api_key_to_env(cleaned)
         os.environ["DASHSCOPE_API_KEY"] = cleaned
@@ -2019,8 +2102,8 @@ async def stream_agent(req: AgentStreamRequest, request: Request) -> StreamingRe
                 yield f"data: {json.dumps(done_chat, ensure_ascii=False)}\n\n"
                 return
 
-            # route == "research"：走四节点 StateGraph 深度知识库研究流（Reporter 阶段实时流式吐字与深度思考）
-            active_research_agent.max_iterations = req.max_iterations
+            # route == "research"：走四节点 StateGraph 深度知识库研究流（请求级独立参数与多轮上下文，无全局可变状态污染）
+            hist_dicts = [{"role": h.role, "content": h.content} for h in req.history]
 
             async def _collect_research():
                 last_state = None
@@ -2031,6 +2114,8 @@ async def stream_agent(req: AgentStreamRequest, request: Request) -> StreamingRe
                     folder=target_folder,
                     enable_web_search=req.web_search,
                     enable_thinking=req.deep_thinking,
+                    max_iterations=req.max_iterations,
+                    history=hist_dicts,
                     on_token=push_token,
                     on_reasoning=push_reasoning,
                     tracer=tracer,

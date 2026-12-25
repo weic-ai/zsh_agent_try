@@ -230,30 +230,107 @@ function writeSessions(sessions) {
   } catch (_) {}
 }
 
-async function saveSessionToCloud(record) {
-  if (currentUserRole !== "admin" || !record || !record.id) return;
+const pendingSessionSaves = new Map(); // sessionId -> { timerId, record, retries }
+const SESSION_SAVE_DEBOUNCE_MS = 220;
+const STREAM_RENDER_INTERVAL_MS = 48;
+
+async function flushSessionSaveToCloud(sessionId) {
+  const entry = pendingSessionSaves.get(sessionId);
+  if (!entry) return;
+  if (entry.timerId) {
+    clearTimeout(entry.timerId);
+    entry.timerId = 0;
+  }
+  if (currentUserRole !== "admin" || !entry.record || !entry.record.id) {
+    pendingSessionSaves.delete(sessionId);
+    return;
+  }
+  const snap = entry.record;
   try {
-    await apiFetch(`/api/sessions/${encodeURIComponent(record.id)}`, {
+    const res = await apiFetch(`/api/sessions/${encodeURIComponent(snap.id)}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        title: record.title || "新会话",
-        updatedAt: record.updatedAt || Date.now(),
-        messages: record.messages || [],
+        title: snap.title || "新会话",
+        updatedAt: snap.updatedAt || Date.now(),
+        baseRev: typeof snap.rev === "number" && snap.rev > 0 ? snap.rev : null,
+        messages: snap.messages || [],
       }),
     });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const data = await res.json().catch(() => null);
+    const saved = data && data.session ? data.session : null;
+    // 若在请求飞行期间没有产生更新的待写快照，则移除队列并回写最新版本号 rev
+    const latestPending = pendingSessionSaves.get(sessionId);
+    if (latestPending && latestPending.record === snap) {
+      pendingSessionSaves.delete(sessionId);
+    }
+    if (saved && saved.id) {
+      const idx = sessionsCache.findIndex((s) => s.id === saved.id);
+      if (idx >= 0) {
+        const nextRev = Number(saved.rev || sessionsCache[idx].rev || 1);
+        if (saved.merged && Array.isArray(saved.messages)) {
+          sessionsCache[idx] = {
+            ...sessionsCache[idx],
+            title: saved.title || sessionsCache[idx].title,
+            updatedAt: Number(saved.updatedAt || sessionsCache[idx].updatedAt),
+            rev: nextRev,
+            messages: saved.messages,
+          };
+          writeSessions(sessionsCache);
+          renderSessionList();
+          if (currentSessionId === saved.id && !activeStreams.has(saved.id)) {
+            loadSession(saved.id, { closeDrawer: false });
+          }
+        } else {
+          sessionsCache[idx] = { ...sessionsCache[idx], rev: nextRev };
+          writeSessions(sessionsCache);
+        }
+      }
+    }
   } catch (_) {
-    // 离线或瞬时断网时已保存在 localStorage 缓存中
+    // 瞬时断网时保留在 localStorage 缓存并进入指数退避重试队列（最多 2 次）
+    const cur = pendingSessionSaves.get(sessionId);
+    if (cur && cur.retries < 2) {
+      cur.retries += 1;
+      const delay = cur.retries === 1 ? 1500 : 4000;
+      cur.timerId = setTimeout(() => flushSessionSaveToCloud(sessionId), delay);
+    }
   }
 }
 
-async function deleteSessionFromCloud(sessionId) {
+function saveSessionToCloud(record, { immediate = false } = {}) {
+  if (currentUserRole !== "admin" || !record || !record.id) return;
+  const sid = record.id;
+  const prev = pendingSessionSaves.get(sid);
+  if (prev && prev.timerId) {
+    clearTimeout(prev.timerId);
+  }
+  const entry = {
+    record,
+    retries: 0,
+    timerId: 0,
+  };
+  pendingSessionSaves.set(sid, entry);
+  if (immediate) {
+    flushSessionSaveToCloud(sid);
+  } else {
+    entry.timerId = setTimeout(() => flushSessionSaveToCloud(sid), SESSION_SAVE_DEBOUNCE_MS);
+  }
+}
+
+function deleteSessionFromCloud(sessionId) {
+  if (sessionId && pendingSessionSaves.has(sessionId)) {
+    const prev = pendingSessionSaves.get(sessionId);
+    if (prev && prev.timerId) clearTimeout(prev.timerId);
+    pendingSessionSaves.delete(sessionId);
+  }
   if (currentUserRole !== "admin" || !sessionId) return;
-  try {
-    await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
-      method: "DELETE",
-    });
-  } catch (_) {}
+  apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+    method: "DELETE",
+  }).catch(() => {});
 }
 
 async function syncCloudSessions({ reloadActive = false } = {}) {
@@ -348,10 +425,13 @@ function persistCurrentSession() {
   }
   const now = Date.now();
   currentSessionUpdatedAt = now;
+  const idx = sessions.findIndex((s) => s.id === currentSessionId);
+  const prevRev = idx >= 0 ? Number(sessions[idx].rev || 0) : 0;
   const record = {
     id: currentSessionId,
     title,
     updatedAt: now,
+    rev: prevRev,
     messages: chatHistory.map((m) => ({
       id: m.id || makeMsgId(),
       role: m.role,
@@ -361,7 +441,6 @@ function persistCurrentSession() {
       ...(m.reasoningMs ? { reasoningMs: m.reasoningMs } : {}),
     })),
   };
-  const idx = sessions.findIndex((s) => s.id === currentSessionId);
   if (idx >= 0) sessions[idx] = record;
   else sessions.unshift(record);
   sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
@@ -611,10 +690,11 @@ function loadSession(id, { closeDrawer = true } = {}) {
     if (live.lastMetaHtml) attachedUI.meta.innerHTML = live.lastMetaHtml;
     if (live.reqCtx.streamedText || live.reqCtx.reasoningText) {
       const stillThinking = Boolean(live.reqCtx.reasoningText && !live.reqCtx.streamedText);
+      const keepOpen = live.reqCtx.userThinkToggled ? live.reqCtx.userThinkOpen : stillThinking;
       attachedUI.bubble.innerHTML = renderReplyWithThinking(
         live.reqCtx.streamedText,
         live.reqCtx.reasoningText,
-        { isThinking: stillThinking, openThink: stillThinking, withCursor: !stillThinking }
+        { isThinking: stillThinking, reasoningMs: live.reqCtx.reasoningMs, openThink: keepOpen, withCursor: !stillThinking }
       );
     } else if (live.lastBubbleHtml) {
       attachedUI.bubble.innerHTML = live.lastBubbleHtml;
@@ -1603,6 +1683,10 @@ async function runAgentRequest({
     reasoningText: "",
     reasoningStartedAt: 0,
     reasoningMs: 0,
+    userThinkToggled: false,
+    userThinkOpen: false,
+    lastRenderAt: 0,
+    renderTimerId: 0,
     finalized: false,
     rafId: 0,
   };
@@ -1659,6 +1743,10 @@ async function runAgentRequest({
       }
     }
   } catch (err) {
+    if (reqCtx.renderTimerId) {
+      clearTimeout(reqCtx.renderTimerId);
+      reqCtx.renderTimerId = 0;
+    }
     if (reqCtx.rafId) {
       cancelAnimationFrame(reqCtx.rafId);
       reqCtx.rafId = 0;
@@ -1697,6 +1785,10 @@ async function runAgentRequest({
       });
     }
   } finally {
+    if (reqCtx.renderTimerId) {
+      clearTimeout(reqCtx.renderTimerId);
+      reqCtx.renderTimerId = 0;
+    }
     if (reqCtx.rafId) {
       cancelAnimationFrame(reqCtx.rafId);
       reqCtx.rafId = 0;
@@ -1795,6 +1887,10 @@ function finalizeAssistantReply(streamState, replyMarkdown, reasoningText = "", 
   const { reqCtx, sessionId } = streamState;
   if (reqCtx.finalized || streamState.deleted) return;
   reqCtx.finalized = true;
+  if (reqCtx.renderTimerId) {
+    clearTimeout(reqCtx.renderTimerId);
+    reqCtx.renderTimerId = 0;
+  }
   if (reqCtx.rafId) {
     cancelAnimationFrame(reqCtx.rafId);
     reqCtx.rafId = 0;
@@ -1836,7 +1932,12 @@ function finalizeAssistantReply(streamState, replyMarkdown, reasoningText = "", 
   if (idx >= 0) {
     const existing = sessions[idx];
     const nextMsgs = Array.isArray(existing.messages) ? [...existing.messages, assistantMsg] : [assistantMsg];
-    const updated = { ...existing, updatedAt: now, messages: nextMsgs };
+    const updated = {
+      ...existing,
+      updatedAt: now,
+      rev: Number(existing.rev || 0),
+      messages: nextMsgs,
+    };
     sessions[idx] = updated;
     sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     writeSessions(sessions.slice(0, MAX_SESSIONS));
@@ -1845,26 +1946,39 @@ function finalizeAssistantReply(streamState, replyMarkdown, reasoningText = "", 
   }
 }
 
+function flushStreamRenderNow(streamState) {
+  const { reqCtx, sessionId } = streamState;
+  reqCtx.rafId = 0;
+  reqCtx.renderTimerId = 0;
+  if (reqCtx.finalized || currentSessionId !== sessionId || !streamState.ui) return;
+  reqCtx.lastRenderAt = performance.now();
+  const stickBottom = isChatNearBottom();
+  const stillThinking = Boolean(reqCtx.reasoningText && !reqCtx.streamedText);
+  const keepOpen = reqCtx.userThinkToggled ? reqCtx.userThinkOpen : stillThinking;
+  streamState.ui.bubble.innerHTML = renderReplyWithThinking(reqCtx.streamedText, reqCtx.reasoningText, {
+    isThinking: stillThinking,
+    reasoningMs: reqCtx.reasoningMs,
+    openThink: keepOpen,
+    withCursor: !stillThinking,
+  });
+  if (stickBottom) {
+    elChatStream.scrollTop = elChatStream.scrollHeight;
+  }
+}
+
 function scheduleStreamRender(streamState) {
   const { reqCtx, sessionId } = streamState;
-  if (reqCtx.rafId || reqCtx.finalized || currentSessionId !== sessionId) return;
-  reqCtx.rafId = requestAnimationFrame(() => {
-    reqCtx.rafId = 0;
-    if (reqCtx.finalized || currentSessionId !== sessionId || !streamState.ui) return;
-    const stickBottom = isChatNearBottom();
-    const stillThinking = Boolean(reqCtx.reasoningText && !reqCtx.streamedText);
-    const existingThink = streamState.ui.bubble.querySelector("details.think-panel");
-    const keepOpen = stillThinking || Boolean(existingThink && existingThink.dataset.userToggled === "1" && existingThink.open);
-    streamState.ui.bubble.innerHTML = renderReplyWithThinking(reqCtx.streamedText, reqCtx.reasoningText, {
-      isThinking: stillThinking,
-      reasoningMs: reqCtx.reasoningMs,
-      openThink: keepOpen,
-      withCursor: !stillThinking,
-    });
-    if (stickBottom) {
-      elChatStream.scrollTop = elChatStream.scrollHeight;
-    }
-  });
+  if (reqCtx.rafId || reqCtx.renderTimerId || reqCtx.finalized || currentSessionId !== sessionId) return;
+  const elapsed = performance.now() - (reqCtx.lastRenderAt || 0);
+  if (elapsed >= STREAM_RENDER_INTERVAL_MS) {
+    reqCtx.rafId = requestAnimationFrame(() => flushStreamRenderNow(streamState));
+  } else {
+    reqCtx.renderTimerId = setTimeout(() => {
+      reqCtx.renderTimerId = 0;
+      if (reqCtx.finalized || currentSessionId !== sessionId) return;
+      reqCtx.rafId = requestAnimationFrame(() => flushStreamRenderNow(streamState));
+    }, Math.max(8, STREAM_RENDER_INTERVAL_MS - elapsed));
+  }
 }
 
 function handleStreamEvent(ev, streamState) {
@@ -1921,7 +2035,7 @@ function handleStreamEvent(ev, streamState) {
       ui.meta.innerHTML = streamState.lastMetaHtml;
       ui.bubble.innerHTML = renderReplyWithThinking(finalMd, finalReason, {
         reasoningMs: finalReasonMs,
-        openThink: false,
+        openThink: reqCtx.userThinkToggled ? reqCtx.userThinkOpen : false,
       });
     }
     finalizeAssistantReply(streamState, finalMd, finalReason, finalReasonMs);
@@ -1981,7 +2095,7 @@ function handleStreamEvent(ev, streamState) {
       ui.meta.innerHTML = streamState.lastMetaHtml;
       ui.bubble.innerHTML = renderReplyWithThinking(finalMd, finalReason, {
         reasoningMs: finalReasonMs,
-        openThink: false,
+        openThink: reqCtx.userThinkToggled ? reqCtx.userThinkOpen : false,
       });
       renderEvidences(ev.text_evidences || [], ev.image_evidences || []);
     }
@@ -2106,7 +2220,16 @@ elChatStream.addEventListener("click", async (e) => {
   const thinkSummary = e.target.closest("summary.think-summary");
   if (thinkSummary) {
     const det = thinkSummary.closest("details.think-panel");
-    if (det) det.dataset.userToggled = "1";
+    const row = thinkSummary.closest(".msg-row.assistant");
+    if (det) {
+      det.dataset.userToggled = "1";
+      const nextOpen = !det.open;
+      const live = currentSessionId ? activeStreams.get(currentSessionId) : null;
+      if (live && live.ui && live.ui.row === row) {
+        live.reqCtx.userThinkToggled = true;
+        live.reqCtx.userThinkOpen = nextOpen;
+      }
+    }
     return;
   }
 

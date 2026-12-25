@@ -57,7 +57,8 @@ class SessionStore:
                         id TEXT PRIMARY KEY,
                         title TEXT NOT NULL,
                         created_at INTEGER NOT NULL,
-                        updated_at INTEGER NOT NULL
+                        updated_at INTEGER NOT NULL,
+                        rev INTEGER NOT NULL DEFAULT 1
                     );
 
                     CREATE TABLE IF NOT EXISTS messages (
@@ -79,6 +80,9 @@ class SessionStore:
                         ON messages(session_id, seq ASC);
                     """
                 )
+                session_cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+                if "rev" not in session_cols:
+                    conn.execute("ALTER TABLE sessions ADD COLUMN rev INTEGER NOT NULL DEFAULT 1")
                 cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
                 if "reasoning" not in cols:
                     conn.execute("ALTER TABLE messages ADD COLUMN reasoning TEXT NOT NULL DEFAULT ''")
@@ -135,7 +139,7 @@ class SessionStore:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT id, title, created_at, updated_at
+                SELECT id, title, created_at, updated_at, rev
                 FROM sessions
                 ORDER BY updated_at DESC
                 LIMIT ?
@@ -185,6 +189,7 @@ class SessionStore:
                         "title": r["title"],
                         "createdAt": r["created_at"],
                         "updatedAt": r["updated_at"],
+                        "rev": int(r["rev"] or 1),
                         "messages": msgs,
                     }
                 )
@@ -194,7 +199,7 @@ class SessionStore:
         self.ensure_schema()
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT id, title, created_at, updated_at FROM sessions WHERE id = ?",
+                "SELECT id, title, created_at, updated_at, rev FROM sessions WHERE id = ?",
                 (session_id,),
             ).fetchone()
             if row is None:
@@ -227,6 +232,7 @@ class SessionStore:
                 "title": row["title"],
                 "createdAt": row["created_at"],
                 "updatedAt": row["updated_at"],
+                "rev": int(row["rev"] or 1),
                 "messages": msgs,
             }
 
@@ -236,8 +242,9 @@ class SessionStore:
         messages: list[dict[str, Any]],
         title: str | None = None,
         updated_at: int | None = None,
+        expected_rev: int | None = None,
     ) -> dict[str, Any] | None:
-        """创建或全量更新单条会话；若传入消息列表为空则自动清理该空会话."""
+        """创建或更新单条会话；携带旧 expected_rev 时自动做无损消息合并以防跨设备并发覆盖."""
         self.ensure_schema()
         sid = session_id.strip()
         if not sid:
@@ -249,24 +256,67 @@ class SessionStore:
             return None
 
         now = updated_at if (updated_at and updated_at > 0) else _now_ms()
-        final_title = self._derive_title(title, norm_msgs)
+        merged_conflict = False
 
         with self._lock, self._connect() as conn:
             existing = conn.execute(
-                "SELECT created_at FROM sessions WHERE id = ?",
+                "SELECT created_at, updated_at, rev FROM sessions WHERE id = ?",
                 (sid,),
             ).fetchone()
             created_at = int(existing["created_at"]) if existing else now
+            current_rev = int(existing["rev"] or 1) if existing else 0
+
+            # 乐观并发合并保护：若客户端基于旧版本 rev 发起写入，保留另一台设备已写入的新增消息，绝不覆盖丢失
+            if existing is not None and expected_rev is not None and expected_rev < current_rev:
+                merged_conflict = True
+                db_msg_rows = conn.execute(
+                    """
+                    SELECT id, role, content, quote_excerpt, reasoning, reasoning_ms
+                    FROM messages
+                    WHERE session_id = ?
+                    ORDER BY seq ASC
+                    """,
+                    (sid,),
+                ).fetchall()
+                db_msgs: list[dict[str, Any]] = [
+                    {
+                        "id": self._strip_sid_prefix(sid, mr["id"]),
+                        "role": mr["role"],
+                        "content": mr["content"],
+                        "quoteExcerpt": mr["quote_excerpt"] or "",
+                        "reasoning": mr["reasoning"] or "",
+                        "reasoningMs": int(mr["reasoning_ms"] or 0),
+                    }
+                    for mr in db_msg_rows
+                ]
+                seen_ids = {m["id"] for m in db_msgs}
+                merged_list = list(db_msgs)
+                incoming_by_id = {m["id"]: m for m in norm_msgs}
+                # 更新已有消息（如刚流式完成的回复内容），并追加本端新增的消息
+                for idx_m, dm in enumerate(merged_list):
+                    inc = incoming_by_id.get(dm["id"])
+                    if inc and len(inc["content"]) >= len(dm["content"]):
+                        merged_list[idx_m] = inc
+                for inc in norm_msgs:
+                    if inc["id"] not in seen_ids:
+                        merged_list.append(inc)
+                        seen_ids.add(inc["id"])
+                norm_msgs = merged_list
+                now = max(now, int(existing["updated_at"] or 0) + 1)
+
+            next_rev = current_rev + 1
+            final_title = self._derive_title(title, norm_msgs)
 
             conn.execute(
                 """
-                INSERT INTO sessions (id, title, created_at, updated_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO sessions (id, title, created_at, updated_at, rev)
+                VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     title = excluded.title,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    rev = excluded.rev
                 """,
-                (sid, final_title, created_at, now),
+                (sid, final_title, created_at, now, next_rev),
             )
             conn.execute("DELETE FROM messages WHERE session_id = ?", (sid,))
 
@@ -328,6 +378,8 @@ class SessionStore:
             "title": final_title,
             "createdAt": created_at,
             "updatedAt": now,
+            "rev": next_rev,
+            "merged": merged_conflict,
             "messages": out_msgs,
         }
 

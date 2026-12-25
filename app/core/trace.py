@@ -36,9 +36,10 @@ class TraceSpan:
 
 @dataclass
 class TraceCollector:
-    """收集单次 Agent 研究任务的完整调用链，用于统计总耗时与 Token 成本."""
+    """收集单次 Agent 研究任务的完整调用链，用于统计真实端到端总耗时与 Token 成本."""
 
     trace_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    started_ms: float = field(default_factory=lambda: time.perf_counter() * 1000.0)
     spans: list[TraceSpan] = field(default_factory=list)
 
     @contextmanager
@@ -60,13 +61,22 @@ class TraceCollector:
             span.end_ms = time.perf_counter() * 1000.0
 
     def summary(self) -> dict[str, Any]:
+        now_ms = time.perf_counter() * 1000.0
         total_prompt = sum(s.prompt_tokens for s in self.spans)
         total_completion = sum(s.completion_tokens for s in self.spans)
-        total_duration = round(sum(s.duration_ms for s in self.spans), 2)
+        span_sum_duration = round(sum(s.duration_ms for s in self.spans), 2)
+        if self.spans:
+            min_start = min(s.start_ms for s in self.spans)
+            max_end = max((s.end_ms if s.end_ms > 0 else now_ms) for s in self.spans)
+            wall_duration = round(max(0.0, now_ms - self.started_ms, max_end - min_start), 2)
+        else:
+            wall_duration = round(max(0.0, now_ms - self.started_ms), 2)
         return {
             "trace_id": self.trace_id,
             "span_count": len(self.spans),
-            "total_duration_ms": total_duration,
+            "total_duration_ms": wall_duration,
+            "wall_duration_ms": wall_duration,
+            "span_sum_duration_ms": span_sum_duration,
             "total_prompt_tokens": total_prompt,
             "total_completion_tokens": total_completion,
             "total_tokens": total_prompt + total_completion,

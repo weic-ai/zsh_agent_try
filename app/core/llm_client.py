@@ -189,6 +189,8 @@ class AsyncLLMClient:
             "temperature": self.config.temperature,
             "stream": True,
         }
+        if self.config.provider in ("bailian", "deepseek", "openai"):
+            payload["stream_options"] = {"include_usage": True}
         if enable_search and self.config.provider == "bailian":
             payload["enable_search"] = True
         if enable_thinking and self.config.provider == "bailian":
@@ -385,6 +387,37 @@ class AsyncLLMClient:
             model=resolved_model,
         )
 
+    async def _post_json_with_retry(
+        self,
+        url: str,
+        body: bytes,
+        headers: dict[str, str],
+        label: str = "LLM API",
+    ) -> dict[str, Any]:
+        """统一的异步指数退避 JSON POST 封装（同时服务于 chat / vision_chat / embed）."""
+        last_err: Exception | None = None
+        for attempt in range(self.config.max_retries):
+            try:
+                return await asyncio.to_thread(self._sync_post, url, body, headers)
+            except urllib.error.HTTPError as exc:
+                last_err = exc
+                # 仅对 408/429 (超时/限流) 和 5xx (服务端瞬时故障) 做指数退避重试；400/401/404 直接抛出
+                if exc.code not in (408, 429, 500, 502, 503, 504):
+                    err_detail = ""
+                    try:
+                        err_detail = exc.read().decode("utf-8", errors="replace")
+                    except Exception:
+                        pass
+                    raise RuntimeError(f"{label} 请求失败 (HTTP {exc.code}): {err_detail}") from exc
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                last_err = exc
+
+            if attempt < self.config.max_retries - 1:
+                backoff = (0.5 * (2**attempt)) + random.uniform(0.05, 0.25)
+                await asyncio.sleep(backoff)
+
+        raise RuntimeError(f"{label} 在重试 {self.config.max_retries} 次后仍失败: {last_err}")
+
     async def _chat_with_retry(
         self,
         messages: list[dict[str, Any]],
@@ -408,26 +441,8 @@ class AsyncLLMClient:
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self.config.api_key}",
         }
-
-        last_err: Exception | None = None
-        for attempt in range(self.config.max_retries):
-            try:
-                raw_data = await asyncio.to_thread(self._sync_post, url, body, headers)
-                return self._parse_openai_response(raw_data)
-            except urllib.error.HTTPError as exc:
-                last_err = exc
-                # 仅对 429 (限流) 和 5xx (服务端瞬时故障) 做指数退避重试；400/401 直接抛出
-                if exc.code not in (429, 500, 502, 503, 504):
-                    err_detail = exc.read().decode("utf-8", errors="replace")
-                    raise RuntimeError(f"LLM API 请求失败 (HTTP {exc.code}): {err_detail}") from exc
-            except (urllib.error.URLError, TimeoutError) as exc:
-                last_err = exc
-
-            if attempt < self.config.max_retries - 1:
-                backoff = (0.5 * (2**attempt)) + random.uniform(0.05, 0.25)
-                await asyncio.sleep(backoff)
-
-        raise RuntimeError(f"LLM API 在重试 {self.config.max_retries} 次后仍失败: {last_err}")
+        raw_data = await self._post_json_with_retry(url, body, headers, label="LLM Chat API")
+        return self._parse_openai_response(raw_data)
 
     def _sync_post(self, url: str, body: bytes, headers: dict[str, str]) -> dict[str, Any]:
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
@@ -533,7 +548,9 @@ class AsyncLLMClient:
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.config.api_key}"}
 
         async def _do() -> LLMResponse:
-            raw = await asyncio.to_thread(self._sync_post, url, json.dumps(payload).encode("utf-8"), headers)
+            raw = await self._post_json_with_retry(
+                url, json.dumps(payload).encode("utf-8"), headers, label="LLM Vision API"
+            )
             return self._parse_openai_response(raw)
 
         if tracer is not None:
@@ -656,7 +673,7 @@ class AsyncLLMClient:
             for i in range(0, len(subset), batch_size):
                 batch = subset[i : i + batch_size]
                 body = json.dumps({"model": self.config.embedding_model, "input": batch}).encode("utf-8")
-                raw = await asyncio.to_thread(self._sync_post, url, body, headers)
+                raw = await self._post_json_with_retry(url, body, headers, label="Embedding API")
                 items = sorted(raw["data"], key=lambda item: item["index"])
                 all_vecs.extend(item["embedding"] for item in items)
                 total_tokens += int((raw.get("usage") or {}).get("prompt_tokens", 0))

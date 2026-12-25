@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import heapq
 import math
 import re
@@ -271,13 +272,13 @@ class HybridMultimodalRetriever:
         chunks: list[DocumentChunk],
         tracer: TraceCollector | None = None,
     ) -> None:
-        """构建 BM25 倒排与稠密向量双索引."""
+        """构建 BM25 倒排与稠密向量双索引（CPU 密集步骤卸载至工作线程，不阻塞事件循环）."""
         self.chunks = list(chunks)
-        self.bm25.build(self.chunks)
+        await asyncio.to_thread(self.bm25.build, self.chunks)
         embeddings = await self.llm_client.embed(
             [_chunk_searchable_text(c) for c in self.chunks], tracer=tracer
         )
-        self.vector.build(embeddings)
+        await asyncio.to_thread(self.vector.build, embeddings)
 
     def _filter_candidates(
         self,
@@ -301,6 +302,7 @@ class HybridMultimodalRetriever:
         mode: str = "hybrid",  # "hybrid" | "bm25" | "vector"（支持消融对比实验！）
         modality: str | None = None,
         metadata_filters: dict[str, Any] | None = None,
+        query_vector: list[float] | None = None,
         tracer: TraceCollector | None = None,
     ) -> list[ScoredChunk]:
         allowed = self._filter_candidates(modality=modality, metadata_filters=metadata_filters)
@@ -312,10 +314,15 @@ class HybridMultimodalRetriever:
         vec_hits: list[tuple[int, float]] = []
 
         if mode in ("hybrid", "bm25"):
-            bm25_hits = self.bm25.search(query, top_k=recall_depth, allowed_indices=allowed)
+            if len(self.chunks) >= 800:
+                bm25_hits = await asyncio.to_thread(
+                    self.bm25.search, query, recall_depth, allowed
+                )
+            else:
+                bm25_hits = self.bm25.search(query, top_k=recall_depth, allowed_indices=allowed)
 
         if mode in ("hybrid", "vector"):
-            q_vec = (await self.llm_client.embed([query], tracer=tracer))[0]
+            q_vec = query_vector if query_vector is not None else (await self.llm_client.embed([query], tracer=tracer))[0]
             vec_hits = self.vector.search(q_vec, top_k=recall_depth, allowed_indices=allowed)
 
         if mode == "bm25":
