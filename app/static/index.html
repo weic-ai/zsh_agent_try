@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Lumina Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261225f" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261225g" />
 </head>
 <body>
   <div class="app-shell" id="appShell">
@@ -51,6 +51,20 @@
             <rect x="14" y="14" width="7" height="7" rx="1.5" />
           </svg>
           <span>知识库</span>
+        </button>
+
+        <button id="btnOpenEvo" class="sidebar-nav-btn" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2v4" />
+            <path d="M12 18v4" />
+            <path d="m4.93 4.93 2.83 2.83" />
+            <path d="m16.24 16.24 2.83 2.83" />
+            <path d="M2 12h4" />
+            <path d="M18 12h4" />
+            <circle cx="12" cy="12" r="3.2" />
+          </svg>
+          <span>进化舱</span>
+          <span id="evoDraftBadge" class="evo-nav-badge hidden">0</span>
         </button>
 
         <button id="btnOpenKey" class="sidebar-nav-btn" type="button">
@@ -160,6 +174,22 @@
               </div>
             </div>
             <div id="subQueryBox" class="subquery-box hidden"></div>
+          </div>
+
+          <!-- 自进化器官快捷栏与沙箱微组件舞台（仅管理员存在置顶或打开的器官时显示） -->
+          <div id="organDockBar" class="organ-dock-bar hidden" aria-label="自进化器官栏"></div>
+          <div id="organStagePanel" class="card organ-stage-card hidden">
+            <div class="organ-stage-head">
+              <div class="organ-stage-title-wrap">
+                <span id="organStageTitle" class="organ-stage-title">🧬 器官</span>
+                <a id="organStageSourceLink" class="organ-source-link hidden" href="#" target="_blank" rel="noopener noreferrer">来源 ↗</a>
+              </div>
+              <div class="organ-stage-actions">
+                <button id="btnReloadOrganFrame" class="btn btn-ghost btn-xs" type="button">刷新</button>
+                <button id="btnCloseOrganStage" class="btn btn-ghost btn-xs" type="button">收起</button>
+              </div>
+            </div>
+            <iframe id="activeOrganFrame" class="organ-iframe" sandbox="allow-scripts" title="Lumina 自进化微组件沙箱"></iframe>
           </div>
 
           <!-- 主对话区：空态居中 Hero + 悬浮胶囊输入框；有消息后平滑展开为流式对话 -->
@@ -462,6 +492,82 @@
     </div>
   </div>
 
+  <div id="evoModal" class="modal-backdrop hidden">
+    <div class="modal evo-modal">
+      <div class="modal-header">
+        <h3>进化舱</h3>
+        <button class="close-btn" data-close="evoModal" type="button" aria-label="关闭进化舱">✕</button>
+      </div>
+
+      <div class="auth-role-tabs evo-tabs" id="evoTabs" role="tablist">
+        <button class="auth-role-tab active" data-evo-tab="create" type="button" role="tab">创造器官</button>
+        <button class="auth-role-tab" data-evo-tab="library" type="button" role="tab">器官库 <span id="evoTabDraftCount" class="evo-tab-pill hidden">0</span></button>
+        <button class="auth-role-tab" data-evo-tab="auto" type="button" role="tab">自主巡航</button>
+      </div>
+
+      <!-- Tab 1: 主动造器官 (Mode A) -->
+      <div id="evoPaneCreate" class="evo-pane">
+        <textarea id="evoGoalInput" class="evo-goal-input" rows="3" placeholder="输入想长出的新功能，或粘贴 GitHub 仓库 / B站链接（也可在聊天框直接发 /evolve …）"></textarea>
+        <div class="evo-create-bar">
+          <label class="evo-check-pill">
+            <input id="evoForageCheck" type="checkbox" checked />
+            <span>先逛 GitHub / B站采集灵感</span>
+          </label>
+          <button id="btnStartEvolve" class="btn btn-primary" type="button">开始进化</button>
+        </div>
+        <div id="evoLiveSteps" class="evo-steps-box hidden"></div>
+      </div>
+
+      <!-- Tab 2: 器官库与待审草稿 -->
+      <div id="evoPaneLibrary" class="evo-pane hidden">
+        <div id="evoOrganList" class="evo-organ-list"></div>
+        <div id="evoCodeDrawer" class="evo-code-drawer hidden">
+          <div class="evo-code-head">
+            <span id="evoCodeTitle">器官源码</span>
+            <button id="btnCloseEvoCode" class="btn btn-ghost btn-xs" type="button">收起</button>
+          </div>
+          <pre id="evoCodePre" class="evo-code-pre"></pre>
+        </div>
+      </div>
+
+      <!-- Tab 3: 夜间低功耗自主进化 (Mode B) -->
+      <div id="evoPaneAuto" class="evo-pane hidden">
+        <div class="evo-setting-row">
+          <span>定时逛 GitHub / B站攒进化提案</span>
+          <input id="evoAutoSwitch" type="checkbox" class="doc-check" />
+        </div>
+        <div class="evo-setting-row">
+          <span>巡航频率</span>
+          <select id="evoAutoInterval" class="evo-select">
+            <option value="24">每 24 小时 1 次</option>
+            <option value="48">每 48 小时 1 次</option>
+            <option value="12">每 12 小时 1 次</option>
+          </select>
+        </div>
+        <div class="evo-setting-row">
+          <span>灵感来源</span>
+          <div class="evo-source-checks">
+            <label class="evo-check-pill"><input id="evoSrcGithub" type="checkbox" checked /><span>GitHub</span></label>
+            <label class="evo-check-pill"><input id="evoSrcBilibili" type="checkbox" checked /><span>B站</span></label>
+          </div>
+        </div>
+        <div class="evo-setting-row">
+          <span>每日硬上限</span>
+          <select id="evoDailyBudget" class="evo-select">
+            <option value="6000">6,000 tokens (≈ ¥0.01)</option>
+            <option value="12000" selected>12,000 tokens (≈ ¥0.02)</option>
+            <option value="24000">24,000 tokens (≈ ¥0.04)</option>
+          </select>
+        </div>
+        <div id="evoBudgetStatus" class="evo-budget-bar">今日自动消耗 0 / 12,000 tokens · 待审草稿满 3 个自动停跑</div>
+        <div class="modal-footer">
+          <button id="btnEvoAutoRunNow" class="btn btn-ghost" type="button">立即觅食一次</button>
+          <button id="btnSaveEvoAuto" class="btn btn-primary" type="button">保存设置</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div id="authGate" class="modal-backdrop hidden">
     <div class="modal auth-modal">
       <div class="auth-role-tabs" id="authRoleTabs" role="tablist" aria-label="选择登录身份">
@@ -479,6 +585,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261225f"></script>
+  <script src="/static/app.js?v=20261225g"></script>
 </body>
 </html>

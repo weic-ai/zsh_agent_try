@@ -16,6 +16,10 @@ let activeFollowUp = null; // { msgId, excerpt, fullText }
 let currentSessionUpdatedAt = 0;
 let cloudSyncReady = false;
 let adminLocalRestored = false;
+let pinnedOrgansCache = [];
+let allOrgansCache = [];
+let activeStageOrganId = null;
+let activeStageNonce = "";
 
 function isGuestRole() {
   return currentUserRole === "guest";
@@ -1314,13 +1318,17 @@ function applyRoleUI(role) {
   document.body.classList.toggle("is-guest-mode", isGuest);
 
   const elIngestNav = document.getElementById("btnOpenIngest");
+  const elEvoNav = document.getElementById("btnOpenEvo");
   const elGuestNav = document.getElementById("btnOpenGuestConfig");
   const elFolderHead = document.getElementById("sidebarFolderHead");
   const elHistoryHead = document.getElementById("sidebarHistoryHead");
   const elSearchBtn = document.getElementById("btnSearchSessions");
   const elSyncNote = document.getElementById("sidebarSyncNote");
+  const elDock = document.getElementById("organDockBar");
+  const elStage = document.getElementById("organStagePanel");
 
   if (elIngestNav) elIngestNav.classList.toggle("hidden", isGuest);
+  if (elEvoNav) elEvoNav.classList.toggle("hidden", isGuest);
   if (elBtnComposerKb) elBtnComposerKb.classList.toggle("hidden", isGuest);
   if (elGuestNav) elGuestNav.classList.toggle("hidden", isGuest);
   if (elFolderHead) elFolderHead.classList.toggle("hidden", isGuest);
@@ -1328,6 +1336,8 @@ function applyRoleUI(role) {
   if (elHistoryHead) elHistoryHead.classList.toggle("hidden", isGuest);
   if (elSearchBtn) elSearchBtn.classList.toggle("hidden", isGuest);
   if (elSyncNote) elSyncNote.classList.toggle("hidden", isGuest);
+  if (isGuest && elDock) elDock.classList.add("hidden");
+  if (isGuest && elStage) elStage.classList.add("hidden");
   if (isGuest && elSessionSearchWrap) elSessionSearchWrap.classList.add("hidden");
 
   if (isGuest) {
@@ -1371,6 +1381,11 @@ async function refreshStatus() {
       guestTip.textContent = data.guest_configured
         ? "当前状态：✅ 访客通道已开启。访客仅能使用隔离临时页面，无法查看管理员知识库与聊天记录。"
         : "当前状态：⚪ 访客通道未开启。设置下方访客密码后，访客即可在登录页选择「访客」进入。";
+    }
+    if (!isGuestRole()) {
+      pinnedOrgansCache = Array.isArray(data.pinned_organs) ? data.pinned_organs : [];
+      syncEvoDraftBadges(Number(data.evolved_draft_count || 0));
+      renderOrganDockBar();
     }
     if (!isGuestRole() && !cloudSyncReady) {
       cloudSyncReady = true;
@@ -2100,6 +2115,13 @@ function handleStreamEvent(ev, streamState) {
       renderEvidences(ev.text_evidences || [], ev.image_evidences || []);
     }
     finalizeAssistantReply(streamState, finalMd, finalReason, finalReasonMs);
+  } else if (ev.type === "organ_evolved") {
+    if (ev.organ && !isGuestRole()) {
+      refreshStatus();
+      if (viewing) {
+        openOrganInStage(ev.organ);
+      }
+    }
   } else if (ev.type === "error") {
     reqCtx.finalized = true;
     if (viewing && ui) {
@@ -3433,3 +3455,479 @@ if (lockBtn) {
 
 renderSessionList();
 refreshStatus();
+
+// ============================================================================
+// 自进化引擎前端控制器 (Mode A 一句话造器官 + Mode B 夜间低功耗草稿审批 + Iframe 安全通信桥)
+// ============================================================================
+
+function syncEvoDraftBadges(draftCount) {
+  const n = Math.max(0, Number(draftCount || 0));
+  for (const id of ["evoDraftBadge", "evoTabDraftCount"]) {
+    const el = document.getElementById(id);
+    if (el) {
+      el.textContent = String(n);
+      el.classList.toggle("hidden", n === 0);
+    }
+  }
+}
+
+function renderOrganDockBar() {
+  const bar = document.getElementById("organDockBar");
+  if (!bar) return;
+  if (isGuestRole() || !pinnedOrgansCache.length) {
+    bar.classList.add("hidden");
+    bar.innerHTML = "";
+    return;
+  }
+  bar.classList.remove("hidden");
+  const pillsHtml = pinnedOrgansCache
+    .map((o) => {
+      const active = activeStageOrganId === o.id ? " active" : "";
+      return `<button class="organ-pill${active}" type="button" data-open-organ="${escapeHtml(o.id)}" title="${escapeHtml(o.description || o.title)}"><span>${escapeHtml(o.icon || "🧬")}</span><span>${escapeHtml(o.title)}</span></button>`;
+    })
+    .join("");
+  bar.innerHTML = `${pillsHtml}<button class="organ-pill is-add" type="button" data-open-evo-modal="1" title="打开进化舱">＋ 进化</button>`;
+}
+
+function openOrganInStage(organ) {
+  if (!organ || !organ.id || isGuestRole()) return;
+  const stage = document.getElementById("organStagePanel");
+  const frame = document.getElementById("activeOrganFrame");
+  const titleEl = document.getElementById("organStageTitle");
+  const srcLink = document.getElementById("organStageSourceLink");
+  if (!stage || !frame) return;
+
+  activeStageOrganId = organ.id;
+  activeStageNonce = `n_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  if (titleEl) titleEl.textContent = `${organ.icon || "🧬"} ${organ.title}`;
+  if (srcLink) {
+    const u = String(organ.source_url || "").trim();
+    if (/^https?:\/\//i.test(u)) {
+      srcLink.href = u;
+      srcLink.classList.remove("hidden");
+    } else {
+      srcLink.classList.add("hidden");
+    }
+  }
+  stage.classList.remove("hidden");
+  frame.style.height = "170px";
+  frame.src = `/api/evolution/organs/${encodeURIComponent(organ.id)}/frame?nonce=${encodeURIComponent(activeStageNonce)}&t=${Date.now()}`;
+  renderOrganDockBar();
+}
+
+function closeOrganStage() {
+  const stage = document.getElementById("organStagePanel");
+  const frame = document.getElementById("activeOrganFrame");
+  activeStageOrganId = null;
+  activeStageNonce = "";
+  if (frame) frame.src = "about:blank";
+  if (stage) stage.classList.add("hidden");
+  renderOrganDockBar();
+}
+
+window.addEventListener("message", async (ev) => {
+  const d = ev.data;
+  if (!d || d.__luminaOrgan !== true) return;
+  const frame = document.getElementById("activeOrganFrame");
+  if (!frame || ev.source !== frame.contentWindow) return;
+  if (!activeStageOrganId || d.organId !== activeStageOrganId || d.nonce !== activeStageNonce) return;
+
+  if (d.method === "resize") {
+    const h = Math.max(80, Math.min(Number((d.payload && d.payload.height) || 170), 560));
+    frame.style.height = `${h}px`;
+    return;
+  }
+
+  const reply = (result, error = "") => {
+    if (!frame.contentWindow) return;
+    frame.contentWindow.postMessage(
+      {
+        __luminaOrganReply: true,
+        organId: d.organId,
+        reqId: d.reqId,
+        result,
+        error,
+      },
+      "*"
+    );
+  };
+
+  try {
+    if (d.method === "call_skill") {
+      const res = await apiFetch(`/api/evolution/organs/${encodeURIComponent(d.organId)}/invoke`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ params: (d.payload && d.payload.params) || {} }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(json.detail || `HTTP ${res.status}`);
+      reply(json.result || {});
+    } else if (d.method === "set_state") {
+      const res = await apiFetch(`/api/evolution/organs/${encodeURIComponent(d.organId)}/state`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ state: (d.payload && d.payload.state) || {} }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(json.detail || `HTTP ${res.status}`);
+      reply({ ok: true });
+    } else {
+      reply(null, "未知的器官 RPC 方法");
+    }
+  } catch (err) {
+    reply(null, err && err.message ? err.message : String(err));
+  }
+});
+
+function switchEvoTab(tabName) {
+  const panes = {
+    create: document.getElementById("evoPaneCreate"),
+    library: document.getElementById("evoPaneLibrary"),
+    auto: document.getElementById("evoPaneAuto"),
+  };
+  Object.entries(panes).forEach(([k, el]) => {
+    if (el) el.classList.toggle("hidden", k !== tabName);
+  });
+  document.querySelectorAll("#evoTabs [data-evo-tab]").forEach((btn) => {
+    btn.classList.toggle("active", btn.getAttribute("data-evo-tab") === tabName);
+  });
+}
+
+async function loadEvolutionOverview() {
+  if (isGuestRole()) return;
+  try {
+    const res = await apiFetch("/api/evolution/overview");
+    if (!res.ok) return;
+    const data = await res.json();
+    allOrgansCache = Array.isArray(data.organs) ? data.organs : [];
+    pinnedOrgansCache = allOrgansCache.filter((o) => o.status === "active" && o.pinned);
+    const draftCount = allOrgansCache.filter((o) => o.status === "draft").length;
+    syncEvoDraftBadges(draftCount);
+    renderOrganDockBar();
+    renderEvoLibraryList();
+    applyAutoConfigToForm(data.auto_config || {});
+  } catch (_) {}
+}
+
+function applyAutoConfigToForm(cfg) {
+  const sw = document.getElementById("evoAutoSwitch");
+  const iv = document.getElementById("evoAutoInterval");
+  const gh = document.getElementById("evoSrcGithub");
+  const bi = document.getElementById("evoSrcBilibili");
+  const bd = document.getElementById("evoDailyBudget");
+  const st = document.getElementById("evoBudgetStatus");
+  if (sw) sw.checked = Boolean(cfg.auto_enabled);
+  if (iv && cfg.interval_hours) iv.value = String(cfg.interval_hours);
+  if (Array.isArray(cfg.sources)) {
+    if (gh) gh.checked = cfg.sources.includes("github");
+    if (bi) bi.checked = cfg.sources.includes("bilibili");
+  }
+  if (bd && cfg.daily_token_budget) bd.value = String(cfg.daily_token_budget);
+  if (st) {
+    const used = Number(cfg.tokens_today || 0);
+    const cap = Number(cfg.daily_token_budget || 12000);
+    const drafts = Number(cfg.pending_drafts || 0);
+    const note = cfg.last_auto_note ? ` · ${cfg.last_auto_note}` : "";
+    st.textContent = `今日自动消耗 ${used.toLocaleString()} / ${cap.toLocaleString()} tokens · 待审草稿 ${drafts}/3${note}`;
+  }
+}
+
+function renderEvoLibraryList() {
+  const box = document.getElementById("evoOrganList");
+  if (!box) return;
+  if (!allOrgansCache.length) {
+    box.innerHTML = `<div class="empty-small">尚无已进化器官，可在「创造器官」一句话生成，或开启「自主巡航」。</div>`;
+    return;
+  }
+  const ordered = [...allOrgansCache].sort((a, b) => {
+    const rank = (s) => (s === "draft" ? 0 : s === "active" ? 1 : 2);
+    return rank(a.status) - rank(b.status) || (b.updated_at || 0) - (a.updated_at || 0);
+  });
+  box.innerHTML = ordered
+    .map((o) => {
+      const isDraft = o.status === "draft";
+      const isActive = o.status === "active";
+      const tagText = isDraft
+        ? `待审草稿 · ${o.token_cost || 0} tokens`
+        : isActive
+        ? (o.pinned ? "运行中 · 已置顶" : "运行中")
+        : "已停用";
+      const srcHtml = o.source_url && /^https?:\/\//i.test(o.source_url)
+        ? ` <a class="organ-source-link" href="${escapeHtml(o.source_url)}" target="_blank" rel="noopener noreferrer">${escapeHtml((o.source_title || "灵感来源").slice(0, 26))} ↗</a>`
+        : "";
+      const actions = isDraft
+        ? `
+          <button class="btn btn-primary btn-xs" type="button" data-organ-act="activate" data-id="${escapeHtml(o.id)}">激活挂载</button>
+          <button class="btn btn-ghost btn-xs" type="button" data-organ-act="open" data-id="${escapeHtml(o.id)}">预览试用</button>
+          <button class="btn btn-ghost btn-xs" type="button" data-organ-act="code" data-id="${escapeHtml(o.id)}">源码</button>
+          <button class="btn btn-ghost btn-xs btn-destructive-text" type="button" data-organ-act="delete" data-id="${escapeHtml(o.id)}">丢弃</button>
+        `
+        : `
+          ${isActive ? `<button class="btn btn-primary btn-xs" type="button" data-organ-act="open" data-id="${escapeHtml(o.id)}">打开</button>` : ""}
+          ${isActive ? `<button class="btn btn-ghost btn-xs" type="button" data-organ-act="pin" data-id="${escapeHtml(o.id)}">${o.pinned ? "取消置顶" : "置顶"}</button>` : ""}
+          <button class="btn btn-ghost btn-xs" type="button" data-organ-act="toggle" data-id="${escapeHtml(o.id)}">${isActive ? "停用" : "启用"}</button>
+          <button class="btn btn-ghost btn-xs" type="button" data-organ-act="code" data-id="${escapeHtml(o.id)}">源码</button>
+          <button class="btn btn-ghost btn-xs btn-destructive-text" type="button" data-organ-act="delete" data-id="${escapeHtml(o.id)}">卸载</button>
+        `;
+      return `
+        <div class="evo-organ-card${isDraft ? " is-draft" : ""}">
+          <div class="evo-organ-top">
+            <span class="evo-organ-name">${escapeHtml(o.icon || "🧬")} ${escapeHtml(o.title)}</span>
+            <span class="evo-organ-tag">${escapeHtml(tagText)}</span>
+          </div>
+          <div class="evo-organ-desc">${escapeHtml(o.description || "")}${srcHtml}</div>
+          <div class="evo-organ-actions">${actions}</div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+async function runManualEvolution() {
+  const goalEl = document.getElementById("evoGoalInput");
+  const forageEl = document.getElementById("evoForageCheck");
+  const btn = document.getElementById("btnStartEvolve");
+  const stepsBox = document.getElementById("evoLiveSteps");
+  if (!btn || !stepsBox) return;
+
+  const goal = (goalEl ? goalEl.value : "").trim();
+  const forageOnline = forageEl ? forageEl.checked : true;
+  if (!goal && !forageOnline) {
+    alert("请输入进化需求，或勾选从 GitHub / B站采集灵感");
+    return;
+  }
+
+  btn.disabled = true;
+  btn.textContent = "进化中…";
+  stepsBox.classList.remove("hidden");
+  stepsBox.innerHTML = `<div class="evo-step-line">正在唤醒自进化架构师…</div>`;
+
+  try {
+    const resp = await apiFetch("/api/evolution/evolve/stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        goal,
+        sources: ["github", "bilibili"],
+        forage_online: forageOnline,
+      }),
+    });
+    if (!resp.ok || !resp.body) {
+      const errData = await resp.json().catch(() => ({}));
+      throw new Error(errData.detail || `HTTP ${resp.status}`);
+    }
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buf = "";
+    let evolvedOrgan = null;
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const parts = buf.split("\n\n");
+      buf = parts.pop() || "";
+      for (const block of parts) {
+        const line = block.trim();
+        if (!line.startsWith("data:")) continue;
+        const ev = JSON.parse(line.slice(5).trim());
+        if (ev.type === "evo_step") {
+          const item = document.createElement("div");
+          item.className = "evo-step-line";
+          item.innerHTML = `<strong>[${escapeHtml(String(ev.step || "").toUpperCase())}]</strong><span>${escapeHtml(ev.detail || "")}</span>`;
+          stepsBox.appendChild(item);
+          stepsBox.scrollTop = stepsBox.scrollHeight;
+        } else if (ev.type === "evo_complete") {
+          evolvedOrgan = ev.organ;
+          const okLine = document.createElement("div");
+          okLine.className = "evo-step-line";
+          okLine.innerHTML = `<strong>[完成]</strong><span>已挂载「${escapeHtml(evolvedOrgan?.title || "新器官")}」（消耗 ${Number(ev.token_cost || 0)} tokens）</span>`;
+          stepsBox.appendChild(okLine);
+        } else if (ev.type === "evo_error") {
+          throw new Error(ev.message || "进化自测未通过");
+        }
+      }
+    }
+
+    await loadEvolutionOverview();
+    if (evolvedOrgan) {
+      if (goalEl) goalEl.value = "";
+      document.getElementById("evoModal")?.classList.add("hidden");
+      openOrganInStage(evolvedOrgan);
+    }
+  } catch (err) {
+    const failLine = document.createElement("div");
+    failLine.className = "evo-step-line";
+    failLine.innerHTML = `<strong>[拦截]</strong><span>${escapeHtml(err.message || String(err))}</span>`;
+    stepsBox.appendChild(failLine);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "开始进化";
+  }
+}
+
+const elBtnOpenEvo = document.getElementById("btnOpenEvo");
+if (elBtnOpenEvo) {
+  elBtnOpenEvo.addEventListener("click", async () => {
+    if (isGuestRole()) return;
+    document.getElementById("evoModal")?.classList.remove("hidden");
+    await loadEvolutionOverview();
+    const hasDrafts = allOrgansCache.some((o) => o.status === "draft");
+    if (hasDrafts) switchEvoTab("library");
+  });
+}
+
+const elEvoTabs = document.getElementById("evoTabs");
+if (elEvoTabs) {
+  elEvoTabs.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-evo-tab]");
+    if (!btn) return;
+    const tab = btn.getAttribute("data-evo-tab");
+    switchEvoTab(tab);
+    if (tab === "library" || tab === "auto") loadEvolutionOverview();
+  });
+}
+
+const elBtnStartEvolve = document.getElementById("btnStartEvolve");
+if (elBtnStartEvolve) elBtnStartEvolve.addEventListener("click", runManualEvolution);
+
+const elOrganDockBar = document.getElementById("organDockBar");
+if (elOrganDockBar) {
+  elOrganDockBar.addEventListener("click", (e) => {
+    const openBtn = e.target.closest("[data-open-organ]");
+    if (openBtn) {
+      const oid = openBtn.getAttribute("data-open-organ");
+      if (activeStageOrganId === oid) {
+        closeOrganStage();
+        return;
+      }
+      const found = pinnedOrgansCache.find((x) => x.id === oid) || allOrgansCache.find((x) => x.id === oid);
+      if (found) openOrganInStage(found);
+      return;
+    }
+    if (e.target.closest("[data-open-evo-modal]")) {
+      document.getElementById("evoModal")?.classList.remove("hidden");
+      switchEvoTab("create");
+      loadEvolutionOverview();
+    }
+  });
+}
+
+const elBtnCloseOrganStage = document.getElementById("btnCloseOrganStage");
+if (elBtnCloseOrganStage) elBtnCloseOrganStage.addEventListener("click", closeOrganStage);
+const elBtnReloadOrganFrame = document.getElementById("btnReloadOrganFrame");
+if (elBtnReloadOrganFrame) {
+  elBtnReloadOrganFrame.addEventListener("click", () => {
+    const cur = pinnedOrgansCache.find((x) => x.id === activeStageOrganId) || allOrgansCache.find((x) => x.id === activeStageOrganId);
+    if (cur) openOrganInStage(cur);
+  });
+}
+
+const elEvoOrganList = document.getElementById("evoOrganList");
+if (elEvoOrganList) {
+  elEvoOrganList.addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-organ-act]");
+    if (!btn) return;
+    const act = btn.getAttribute("data-organ-act");
+    const oid = btn.getAttribute("data-id");
+    const org = allOrgansCache.find((x) => x.id === oid);
+    if (!oid || !org) return;
+
+    if (act === "open") {
+      document.getElementById("evoModal")?.classList.add("hidden");
+      openOrganInStage(org);
+    } else if (act === "activate") {
+      await apiFetch(`/api/evolution/organs/${encodeURIComponent(oid)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "active", pinned: true }),
+      });
+      await loadEvolutionOverview();
+    } else if (act === "pin") {
+      await apiFetch(`/api/evolution/organs/${encodeURIComponent(oid)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pinned: !org.pinned }),
+      });
+      await loadEvolutionOverview();
+    } else if (act === "toggle") {
+      const nextStatus = org.status === "active" ? "disabled" : "active";
+      await apiFetch(`/api/evolution/organs/${encodeURIComponent(oid)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      if (nextStatus === "disabled" && activeStageOrganId === oid) closeOrganStage();
+      await loadEvolutionOverview();
+    } else if (act === "delete") {
+      if (!confirm(`确定彻底卸载「${org.title}」？`)) return;
+      await apiFetch(`/api/evolution/organs/${encodeURIComponent(oid)}`, { method: "DELETE" });
+      if (activeStageOrganId === oid) closeOrganStage();
+      await loadEvolutionOverview();
+    } else if (act === "code") {
+      const res = await apiFetch(`/api/evolution/organs/${encodeURIComponent(oid)}`);
+      if (!res.ok) return;
+      const detail = (await res.json()).organ || {};
+      const drawer = document.getElementById("evoCodeDrawer");
+      const titleEl = document.getElementById("evoCodeTitle");
+      const preEl = document.getElementById("evoCodePre");
+      if (drawer && titleEl && preEl) {
+        titleEl.textContent = `${detail.title || oid} (${detail.slug}.py + UI)`;
+        preEl.textContent = `# === Backend Skill (${detail.slug}.py) ===\n${detail.skill_code || "# 无后端代码"}\n\n/* === Frontend JS === */\n${detail.ui_js || ""}`;
+        drawer.classList.remove("hidden");
+      }
+    }
+  });
+}
+
+const elBtnCloseEvoCode = document.getElementById("btnCloseEvoCode");
+if (elBtnCloseEvoCode) {
+  elBtnCloseEvoCode.addEventListener("click", () => {
+    document.getElementById("evoCodeDrawer")?.classList.add("hidden");
+  });
+}
+
+const elBtnSaveEvoAuto = document.getElementById("btnSaveEvoAuto");
+if (elBtnSaveEvoAuto) {
+  elBtnSaveEvoAuto.addEventListener("click", async () => {
+    const sources = [];
+    if (document.getElementById("evoSrcGithub")?.checked) sources.push("github");
+    if (document.getElementById("evoSrcBilibili")?.checked) sources.push("bilibili");
+    const res = await apiFetch("/api/evolution/auto/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        auto_enabled: Boolean(document.getElementById("evoAutoSwitch")?.checked),
+        interval_hours: Number(document.getElementById("evoAutoInterval")?.value || 24),
+        sources: sources.length ? sources : ["github", "bilibili"],
+        daily_token_budget: Number(document.getElementById("evoDailyBudget")?.value || 12000),
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.auto_config) {
+      applyAutoConfigToForm(data.auto_config);
+      elBtnSaveEvoAuto.textContent = "✓ 已保存";
+      setTimeout(() => { elBtnSaveEvoAuto.textContent = "保存设置"; }, 1400);
+    }
+  });
+}
+
+const elBtnEvoAutoRunNow = document.getElementById("btnEvoAutoRunNow");
+if (elBtnEvoAutoRunNow) {
+  elBtnEvoAutoRunNow.addEventListener("click", async () => {
+    elBtnEvoAutoRunNow.disabled = true;
+    elBtnEvoAutoRunNow.textContent = "正在逛社区造草稿…";
+    try {
+      const res = await apiFetch("/api/evolution/auto/run-now", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      await loadEvolutionOverview();
+      switchEvoTab("library");
+    } catch (err) {
+      alert(err.message || "自主觅食失败");
+    } finally {
+      elBtnEvoAutoRunNow.disabled = false;
+      elBtnEvoAutoRunNow.textContent = "立即觅食一次";
+    }
+  });
+}

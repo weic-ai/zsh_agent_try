@@ -11,6 +11,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import time
 import uuid
@@ -19,7 +20,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Coroutine
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -30,6 +31,8 @@ from app.core.config import LLMConfig
 from app.core.database import AppSettingsStore, EmbeddingCacheStore, SessionStore
 from app.core.llm_client import AsyncLLMClient
 from app.core.trace import TraceCollector
+from app.evolution.engine import EvolutionStore, SelfEvolutionEngine, render_organ_iframe_html
+from app.evolution.sandbox import SkillSandboxError
 from app.rag.chunker import DocumentChunk, SemanticChunker
 from app.rag.file_parser import SUPPORTED_EXTS, extract_text, file_kind, image_to_data_uri
 from app.rag.hybrid_retriever import HybridMultimodalRetriever
@@ -39,9 +42,11 @@ ROOT_DIR = Path(__file__).resolve().parents[2]
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 DATA_DIR = ROOT_DIR / "data"
 UPLOAD_DIR = DATA_DIR / "uploads"
+EVOLUTION_DIR = DATA_DIR / "evolution"
 KB_STATE_PATH = DATA_DIR / "kb_state.json"
 SESSION_DB_PATH = DATA_DIR / "lumina.db"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+EVOLUTION_DIR.mkdir(parents=True, exist_ok=True)
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 ACCESS_TOKEN_ENV = "LUMINA_ACCESS_TOKEN"
 SESSION_COOKIE = "lumina_session"
@@ -144,6 +149,32 @@ class ApiKeyUpdateRequest(BaseModel):
 
 class GuestTokenUpdateRequest(BaseModel):
     guest_token: str = Field(default="", max_length=256)
+
+
+class EvolutionCreateRequest(BaseModel):
+    goal: str = Field(default="", max_length=1200, description="进化需求描述、GitHub 链接或 B站链接")
+    sources: list[str] = Field(default_factory=lambda: ["github", "bilibili"], max_length=4)
+    forage_online: bool = Field(default=True, description="是否先从 GitHub / B站采集最新灵感")
+
+
+class EvolutionOrganPatchRequest(BaseModel):
+    status: str | None = Field(default=None, pattern="^(active|draft|disabled)$")
+    pinned: bool | None = Field(default=None)
+
+
+class EvolutionSkillInvokeRequest(BaseModel):
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class EvolutionStateSaveRequest(BaseModel):
+    state: dict[str, Any] = Field(default_factory=dict)
+
+
+class EvolutionAutoConfigRequest(BaseModel):
+    auto_enabled: bool | None = Field(default=None)
+    interval_hours: int | None = Field(default=None, ge=6, le=168)
+    sources: list[str] | None = Field(default=None, max_length=4)
+    daily_token_budget: int | None = Field(default=None, ge=3000, le=100000)
 
 
 class LuminaRuntime:
@@ -284,7 +315,11 @@ class LuminaRuntime:
         all_chunks = self.active_seed_chunks() + list(self.custom_chunks)
         await new_retriever.index_chunks(all_chunks)
         new_agent = DeepResearchAgent(llm_client=new_llm, retriever=new_retriever)
-        new_chat_agent = GeneralChatAgent(llm_client=new_llm, retriever=new_retriever)
+        new_chat_agent = GeneralChatAgent(
+            llm_client=new_llm,
+            retriever=new_retriever,
+            evolution_engine=_evolution_engine(),
+        )
 
         self.llm_client = new_llm
         self.retriever = new_retriever
@@ -303,6 +338,7 @@ LLMConfig._load_local_dotenv()
 _SESSION_STORE_CACHE: dict[Path, SessionStore] = {}
 _EMBED_CACHE_POOL: dict[Path, EmbeddingCacheStore] = {}
 _SETTINGS_STORE_CACHE: dict[Path, AppSettingsStore] = {}
+_EVO_ENGINE_CACHE: dict[Path, SelfEvolutionEngine] = {}
 
 
 def _embedding_cache() -> EmbeddingCacheStore:
@@ -321,6 +357,16 @@ def _settings_store() -> AppSettingsStore:
         store = AppSettingsStore(db_path=db_path)
         _SETTINGS_STORE_CACHE[db_path] = store
     return store
+
+
+def _evolution_engine() -> SelfEvolutionEngine:
+    db_path = Path(SESSION_DB_PATH)
+    eng = _EVO_ENGINE_CACHE.get(db_path)
+    if eng is None:
+        store = EvolutionStore(db_path=db_path, skills_dir=Path(EVOLUTION_DIR) / "skills")
+        eng = SelfEvolutionEngine(store=store, settings=_settings_store())
+        _EVO_ENGINE_CACHE[db_path] = eng
+    return eng
 
 
 runtime = LuminaRuntime()
@@ -605,7 +651,7 @@ def _apply_security_headers(response: Response, path: str, https: bool = False) 
     response.headers.setdefault(
         "Content-Security-Policy",
         "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
-        "script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'",
+        "script-src 'self'; frame-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'",
     )
     if path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
@@ -748,6 +794,13 @@ async def _on_startup() -> None:
     if token and len(token) < 16:
         logger.warning("LUMINA_ACCESS_TOKEN 过短，建议使用至少 32 位随机字符串")
     await runtime.ensure_ready()
+    _evolution_engine().start_background_loop(lambda: runtime.llm_client)
+
+
+@app.on_event("shutdown")
+async def _on_shutdown() -> None:
+    for eng in list(_EVO_ENGINE_CACHE.values()):
+        eng.stop_background_loop()
 
 
 class AuthLoginRequest(BaseModel):
@@ -939,6 +992,10 @@ async def get_status(request: Request) -> dict:
 
     text_chunks = [c for c in runtime.retriever.chunks if c.modality == "text"]
     img_chunks = [c for c in runtime.retriever.chunks if c.modality == "image"]
+    evo_eng = _evolution_engine()
+    all_organs = await asyncio.to_thread(evo_eng.store.list_organs, None, False)
+    active_organs = [o for o in all_organs if o["status"] == "active"]
+    draft_organs = [o for o in all_organs if o["status"] == "draft"]
     return {
         "role": "admin",
         "provider": cfg.provider,
@@ -952,6 +1009,9 @@ async def get_status(request: Request) -> dict:
         "total_chunks": len(runtime.retriever.chunks),
         "text_chunk_count": len(text_chunks),
         "image_chunk_count": len(img_chunks),
+        "evolved_active_count": len(active_organs),
+        "evolved_draft_count": len(draft_organs),
+        "pinned_organs": [o for o in active_organs if o.get("pinned")][:10],
         "folders": runtime.all_folders(),
         "knowledge_items_truncated": len(runtime.retriever.chunks) > 50,
         "knowledge_items": [
@@ -2011,6 +2071,40 @@ async def stream_agent(req: AgentStreamRequest, request: Request) -> StreamingRe
                 yield f"data: {json.dumps({'type': 'error', 'message': '请输入消息或添加附件后再发送'}, ensure_ascii=False)}\n\n"
                 return
 
+            # 管理员在对话输入框以 /evolve 或 /进化 开头时，直接在对话流中触发五步自进化造器官流水线
+            if not is_guest and (raw_q.lower().startswith("/evolve") or raw_q.startswith("/进化")):
+                evo_goal = re.sub(r"^(?:/evolve|/进化)\s*", "", raw_q, flags=re.IGNORECASE).strip()
+                yield f"data: {json.dumps({'type': 'route_decision', 'route': 'chat', 'reason': '🧬 自进化引擎：外部觅食 -> 自写前后端代码 -> 沙箱自测热挂载'}, ensure_ascii=False)}\n\n"
+                evo_lines: list[str] = ["### 🧬 自进化流水线实时记录\n"]
+                created_org: dict[str, Any] | None = None
+                used_toks = 0
+                async for ev_item in _evolution_engine().evolve_stream(
+                    llm_client=runtime.llm_client,
+                    goal=evo_goal,
+                    sources=("github", "bilibili"),
+                    mode_origin="manual",
+                    forage_online=True,
+                ):
+                    if ev_item.get("type") == "evo_step":
+                        line_piece = f"- **{ev_item.get('step', '').upper()}**：{ev_item.get('detail', '')}\n"
+                        evo_lines.append(line_piece)
+                        yield f"data: {json.dumps({'type': 'token_delta', 'delta': line_piece}, ensure_ascii=False)}\n\n"
+                    elif ev_item.get("type") == "evo_complete":
+                        created_org = ev_item.get("organ")
+                        used_toks = int(ev_item.get("token_cost") or 0)
+                        if created_org:
+                            summary_md = (
+                                f"\n✅ **新器官已热挂载上线**：{created_org['icon']} **{created_org['title']}**（`{created_org['slug']}`）\n"
+                                f"- 功能：{created_org['description']}\n"
+                                f"- 本次进化消耗：`{used_toks}` tokens · 自愈修复：`{created_org['heal_rounds']}` 轮\n"
+                            )
+                            evo_lines.append(summary_md)
+                            yield f"data: {json.dumps({'type': 'token_delta', 'delta': summary_md}, ensure_ascii=False)}\n\n"
+                            yield f"data: {json.dumps({'type': 'organ_evolved', 'organ': {k: v for k, v in created_org.items() if k not in ('skill_code', 'ui_html', 'ui_css', 'ui_js')}}, ensure_ascii=False)}\n\n"
+                full_md = "".join(evo_lines)
+                yield f"data: {json.dumps({'type': 'chat_reply', 'route': 'chat', 'route_reason': '自进化完成', 'reply_markdown': full_md, 'reasoning_content': '', 'reasoning_ms': 0, 'used_tools': [{'name': 'self_evolution_engine', 'arguments': evo_goal, 'output': ''}], 'trace': tracer.summary()}, ensure_ascii=False)}\n\n"
+                return
+
             if image_uris:
                 reason = f"检测到 {len(image_uris)} 张图片附件 -> 多模态视觉模型 ({runtime.llm_client.config.vision_model})"
                 yield f"data: {json.dumps({'type': 'route_decision', 'route': 'chat', 'reason': reason}, ensure_ascii=False)}\n\n"
@@ -2184,6 +2278,171 @@ async def stream_agent(req: AgentStreamRequest, request: Request) -> StreamingRe
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+# ==============================================================================
+# 自进化引擎 API (Self-Evolution Engine: Mode A 主动造器官 + Mode B 夜间低功耗自主提案)
+# 严格仅限管理员访问，访客角色 100% 物理拦截
+# ==============================================================================
+
+
+@app.get("/api/evolution/overview")
+async def evolution_overview(request: Request) -> dict:
+    _require_admin(request)
+    await runtime.ensure_ready()
+    eng = _evolution_engine()
+    organs = await asyncio.to_thread(eng.store.list_organs, None, False)
+    auto_cfg = await asyncio.to_thread(eng.get_auto_config)
+    return {
+        "ok": True,
+        "organs": organs,
+        "auto_config": auto_cfg,
+    }
+
+
+@app.get("/api/evolution/organs/{organ_id}")
+async def evolution_get_organ(organ_id: str, request: Request) -> dict:
+    _require_admin(request)
+    item = await asyncio.to_thread(_evolution_engine().store.get_organ, organ_id, True)
+    if item is None:
+        raise HTTPException(status_code=404, detail="该进化器官不存在或已被卸载")
+    return {"ok": True, "organ": item}
+
+
+@app.post("/api/evolution/evolve/stream")
+async def evolution_create_stream(req: EvolutionCreateRequest, request: Request) -> StreamingResponse:
+    _require_admin(request)
+    await runtime.ensure_ready()
+    eng = _evolution_engine()
+    valid_sources = tuple(s for s in req.sources if s in ("github", "bilibili")) or ("github", "bilibili")
+
+    async def _evo_gen() -> AsyncIterator[str]:
+        try:
+            async for ev in eng.evolve_stream(
+                llm_client=runtime.llm_client,
+                goal=req.goal,
+                sources=valid_sources,
+                mode_origin="manual",
+                forage_online=req.forage_online,
+            ):
+                if ev.get("type") == "evo_complete" and isinstance(ev.get("organ"), dict):
+                    slim = {
+                        k: v
+                        for k, v in ev["organ"].items()
+                        if k not in ("skill_code", "ui_html", "ui_css", "ui_js")
+                    }
+                    ev = {**ev, "organ": slim}
+                yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+        except (asyncio.CancelledError, GeneratorExit):
+            raise
+        except SkillSandboxError as exc:
+            yield f"data: {json.dumps({'type': 'evo_error', 'message': str(exc)}, ensure_ascii=False)}\n\n"
+        except Exception as exc:
+            logger.exception("evolution stream error")
+            msg = f"进化生成失败：{exc}"
+            yield f"data: {json.dumps({'type': 'evo_error', 'message': msg[:260]}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        _evo_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/api/evolution/auto/config")
+async def evolution_update_auto_config(req: EvolutionAutoConfigRequest, request: Request) -> dict:
+    _require_admin(request)
+    updated = await asyncio.to_thread(
+        _evolution_engine().update_auto_config,
+        req.auto_enabled,
+        req.interval_hours,
+        req.sources,
+        req.daily_token_budget,
+    )
+    return {"ok": True, "auto_config": updated}
+
+
+@app.post("/api/evolution/auto/run-now")
+async def evolution_auto_run_now(request: Request) -> dict:
+    """管理员手动触发一次自主觅食进化（以草稿形式存入待审批列表）."""
+    _require_admin(request)
+    await runtime.ensure_ready()
+    try:
+        res = await _evolution_engine().run_auto_forage_once(runtime.llm_client, force=True)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"自主觅食进化异常: {exc}") from exc
+    organ = res.get("organ")
+    if isinstance(organ, dict):
+        organ = {k: v for k, v in organ.items() if k not in ("skill_code", "ui_html", "ui_css", "ui_js")}
+    return {"ok": True, "organ": organ, "auto_config": res.get("auto_config")}
+
+
+@app.patch("/api/evolution/organs/{organ_id}")
+async def evolution_patch_organ(organ_id: str, req: EvolutionOrganPatchRequest, request: Request) -> dict:
+    _require_admin(request)
+    updated = await asyncio.to_thread(
+        _evolution_engine().store.update_status,
+        organ_id,
+        req.status,
+        req.pinned,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail="该进化器官不存在")
+    return {"ok": True, "organ": updated}
+
+
+@app.delete("/api/evolution/organs/{organ_id}")
+async def evolution_delete_organ(organ_id: str, request: Request) -> dict:
+    _require_admin(request)
+    deleted = await asyncio.to_thread(_evolution_engine().store.delete_organ, organ_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="该进化器官不存在")
+    return {"ok": True, "deleted": True}
+
+
+@app.post("/api/evolution/organs/{organ_id}/invoke")
+async def evolution_invoke_skill(organ_id: str, req: EvolutionSkillInvokeRequest, request: Request) -> dict:
+    _require_admin(request)
+    try:
+        out = await _evolution_engine().invoke_organ_skill(organ_id, req.params)
+        return {"ok": True, "result": out}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except SkillSandboxError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.put("/api/evolution/organs/{organ_id}/state")
+async def evolution_save_widget_state(organ_id: str, req: EvolutionStateSaveRequest, request: Request) -> dict:
+    _require_admin(request)
+    try:
+        ok = await asyncio.to_thread(_evolution_engine().store.update_widget_state, organ_id, req.state)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not ok:
+        raise HTTPException(status_code=404, detail="该进化器官不存在")
+    return {"ok": True}
+
+
+@app.get("/api/evolution/organs/{organ_id}/frame")
+async def evolution_organ_iframe(organ_id: str, request: Request, nonce: str = "") -> HTMLResponse:
+    """返回供 `<iframe sandbox='allow-scripts'>` 挂载的无源隔离微组件页面."""
+    _require_admin(request)
+    organ = await asyncio.to_thread(_evolution_engine().store.get_organ, organ_id, True)
+    if organ is None:
+        raise HTTPException(status_code=404, detail="该进化器官不存在")
+    safe_nonce = "".join(ch for ch in (nonce or "")[:40] if ch.isalnum() or ch in ("-", "_"))
+    doc_html = render_organ_iframe_html(organ, safe_nonce)
+    resp = HTMLResponse(content=doc_html)
+    resp.headers["X-Frame-Options"] = "SAMEORIGIN"
+    resp.headers["Content-Security-Policy"] = (
+        "default-src 'none'; img-src 'self' data: https:; style-src 'unsafe-inline'; "
+        "script-src 'unsafe-inline'; media-src data: blob:; connect-src 'none'; frame-ancestors 'self'"
+    )
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 @app.get("/assets/{asset_name}")

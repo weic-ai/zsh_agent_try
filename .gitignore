@@ -8,6 +8,7 @@ venv/
 dist/
 build/
 data/uploads/
+data/evolution/
 data/kb_state.json
 data/*.db*
 data/*.sqlite*
