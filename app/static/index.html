@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Lumina Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261225d" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261225e" />
 </head>
 <body>
   <div class="app-shell" id="appShell">
@@ -82,7 +82,7 @@
         <input id="sessionSearchInput" type="text" placeholder="搜索历史对话…" autocomplete="off" />
       </div>
 
-      <div class="sidebar-section-head">
+      <div class="sidebar-section-head" id="sidebarHistoryHead">
         <span>全部</span>
         <span id="sessionCountMeta" class="sidebar-section-count">0</span>
       </div>
@@ -108,7 +108,6 @@
           </div>
         </div>
         <div class="topbar-actions">
-          <span id="roleBadge" class="status-pill role-pill hidden">管理员</span>
           <span id="memoryTag" class="status-pill hidden">记忆 0 轮</span>
           <div id="engineBadge" class="status-pill">连接中…</div>
           <button id="btnLock" class="btn btn-toolbar hidden" type="button">退出</button>
@@ -465,31 +464,21 @@
 
   <div id="authGate" class="modal-backdrop hidden">
     <div class="modal auth-modal">
-      <div class="modal-header">
-        <h3>欢迎使用 Lumina</h3>
-      </div>
-      <p class="modal-tip">请选择登录身份并输入对应密码：</p>
       <div class="auth-role-tabs" id="authRoleTabs" role="tablist" aria-label="选择登录身份">
-        <button class="auth-role-tab active" data-auth-role="admin" type="button" role="tab" aria-selected="true">
-          <span class="auth-role-title">管理员</span>
-          <span class="auth-role-desc">云端知识库 · 跨端同步记录</span>
-        </button>
-        <button class="auth-role-tab" data-auth-role="guest" type="button" role="tab" aria-selected="false">
-          <span class="auth-role-title">访客</span>
-          <span class="auth-role-desc">权限隔离 · 刷新即全新页面</span>
-        </button>
+        <button class="auth-role-tab active" data-auth-role="admin" type="button" role="tab" aria-selected="true">管理员</button>
+        <button class="auth-role-tab" data-auth-role="guest" type="button" role="tab" aria-selected="false">访客</button>
       </div>
-      <p id="authGateMsg" class="modal-tip auth-role-hint">请输入管理员密码进入个人云端空间。</p>
+      <p id="authGateMsg" class="modal-tip auth-role-hint hidden"></p>
       <div class="pwd-input-wrap">
-        <input id="authTokenInput" type="password" autocomplete="current-password" placeholder="请输入管理员密码" />
+        <input id="authTokenInput" type="password" autocomplete="current-password" placeholder="输入密码" />
         <button id="btnToggleAuthPwd" class="pwd-eye-btn" type="button" aria-label="显示或隐藏密码">显示</button>
       </div>
       <div class="modal-footer">
-        <button id="btnAuthLogin" class="btn btn-primary auth-submit-btn" type="button">以管理员身份进入</button>
+        <button id="btnAuthLogin" class="btn btn-primary auth-submit-btn" type="button">登录</button>
       </div>
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261225d"></script>
+  <script src="/static/app.js?v=20261225e"></script>
 </body>
 </html>

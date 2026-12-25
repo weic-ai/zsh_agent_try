@@ -92,7 +92,6 @@ const elBtnComposerModel = document.getElementById("btnComposerModel");
 const elBtnComposerKb = document.getElementById("btnComposerKb");
 const elBtnWebSearch = document.getElementById("btnWebSearch");
 const elBtnDeepThink = document.getElementById("btnDeepThink");
-const elRoleBadge = document.getElementById("roleBadge");
 const elAppShell = document.getElementById("appShell");
 const elSessionOverlay = document.getElementById("sessionOverlay");
 const elSidebarFolderList = document.getElementById("sidebarFolderList");
@@ -376,8 +375,8 @@ function renderSessionList() {
   const list = document.getElementById("sessionList");
   if (!list) return;
   if (isGuestRole()) {
-    if (elSessionCountMeta) elSessionCountMeta.textContent = "临时";
-    list.innerHTML = `<div class="session-empty">访客模式不保留历史记录<br/>每次进入或刷新均为全新页面</div>`;
+    if (elSessionCountMeta) elSessionCountMeta.textContent = "0";
+    list.innerHTML = "";
     return;
   }
   const allSessions = readSessions().sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
@@ -1229,20 +1228,15 @@ function updateMemoryCounter() {
   }
 }
 
-function applyRoleUI(role, data) {
+function applyRoleUI(role) {
   currentUserRole = role === "guest" ? "guest" : "admin";
   const isGuest = currentUserRole === "guest";
   document.body.classList.toggle("is-guest-mode", isGuest);
 
-  if (elRoleBadge) {
-    elRoleBadge.classList.remove("hidden", "is-admin", "is-guest");
-    elRoleBadge.classList.add(isGuest ? "is-guest" : "is-admin");
-    elRoleBadge.textContent = isGuest ? "访客 · 刷新即清空" : "管理员";
-  }
-
   const elIngestNav = document.getElementById("btnOpenIngest");
   const elGuestNav = document.getElementById("btnOpenGuestConfig");
   const elFolderHead = document.getElementById("sidebarFolderHead");
+  const elHistoryHead = document.getElementById("sidebarHistoryHead");
   const elSearchBtn = document.getElementById("btnSearchSessions");
   const elSyncNote = document.getElementById("sidebarSyncNote");
 
@@ -1251,14 +1245,10 @@ function applyRoleUI(role, data) {
   if (elGuestNav) elGuestNav.classList.toggle("hidden", isGuest);
   if (elFolderHead) elFolderHead.classList.toggle("hidden", isGuest);
   if (elSidebarFolderList) elSidebarFolderList.classList.toggle("hidden", isGuest);
+  if (elHistoryHead) elHistoryHead.classList.toggle("hidden", isGuest);
   if (elSearchBtn) elSearchBtn.classList.toggle("hidden", isGuest);
+  if (elSyncNote) elSyncNote.classList.toggle("hidden", isGuest);
   if (isGuest && elSessionSearchWrap) elSessionSearchWrap.classList.add("hidden");
-
-  if (elSyncNote) {
-    elSyncNote.textContent = isGuest
-      ? "访客隔离空间：无法访问管理员数据，刷新即重置为全新页面。"
-      : "管理员空间：知识库与会话均持久化于云端，手机与电脑实时互通。";
-  }
 
   if (isGuest) {
     sessionsCache = [];
@@ -3135,8 +3125,15 @@ document.getElementById("btnClearKey").addEventListener("click", () => {
 
 
 // 管理员 / 访客 双身份验证与访客密码管理
-function syncAuthRoleUI() {
+function setAuthGateError(text = "") {
   const msg = document.getElementById("authGateMsg");
+  if (!msg) return;
+  const clean = String(text || "").trim();
+  msg.textContent = clean;
+  msg.classList.toggle("hidden", !clean);
+}
+
+function syncAuthRoleUI() {
   const input = document.getElementById("authTokenInput");
   const btn = document.getElementById("btnAuthLogin");
   document.querySelectorAll("#authRoleTabs .auth-role-tab").forEach((tab) => {
@@ -3144,24 +3141,14 @@ function syncAuthRoleUI() {
     tab.classList.toggle("active", active);
     tab.setAttribute("aria-selected", active ? "true" : "false");
   });
-  if (authGateSelectedRole === "guest") {
-    if (msg) {
-      msg.textContent = authConfigState.guest_configured
-        ? "请输入访客密码进入隔离体验空间（每次进入或刷新均为全新页面，不保留记录）。"
-        : "管理员尚未设置访客密码，请先用管理员登录后在左侧「访客密码」中开启。";
-    }
-    if (input) input.placeholder = "请输入访客密码";
-    if (btn) {
-      btn.textContent = "以访客身份进入";
-      btn.disabled = !authConfigState.guest_configured;
-    }
+  if (input) input.placeholder = "输入密码";
+  if (btn) btn.textContent = "登录";
+  if (authGateSelectedRole === "guest" && !authConfigState.guest_configured) {
+    setAuthGateError("未设置访客密码");
+    if (btn) btn.disabled = true;
   } else {
-    if (msg) msg.textContent = "请输入管理员密码进入个人云端空间（知识库与会话均持久化于云端）。";
-    if (input) input.placeholder = "请输入管理员密码";
-    if (btn) {
-      btn.textContent = "以管理员身份进入";
-      btn.disabled = false;
-    }
+    setAuthGateError("");
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -3179,13 +3166,12 @@ async function loadAuthConfigAndShowGate(customMessage = "") {
   showAuthGate(customMessage);
 }
 
-function showAuthGate(message) {
+function showAuthGate(message = "") {
   const gate = document.getElementById("authGate");
   if (!gate) return;
   gate.classList.remove("hidden");
   syncAuthRoleUI();
-  const msg = document.getElementById("authGateMsg");
-  if (msg && message) msg.textContent = message;
+  if (message) setAuthGateError(message);
   const input = document.getElementById("authTokenInput");
   if (input) setTimeout(() => input.focus(), 50);
 }
@@ -3221,16 +3207,15 @@ wirePasswordEyeToggle("btnToggleGuestPwd", "guestTokenInput");
 
 async function submitAuthToken() {
   const input = document.getElementById("authTokenInput");
-  const msg = document.getElementById("authGateMsg");
   const btn = document.getElementById("btnAuthLogin");
   const token = (input ? input.value : "").trim();
   if (!token) {
-    if (msg) msg.textContent = authGateSelectedRole === "guest" ? "请输入访客密码" : "请输入管理员密码";
+    setAuthGateError("请输入密码");
     return;
   }
   if (btn) {
     btn.disabled = true;
-    btn.textContent = "验证中…";
+    btn.textContent = "登录中…";
   }
   try {
     const res = await fetch("/api/auth/login", {
@@ -3240,16 +3225,16 @@ async function submitAuthToken() {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      if (msg) msg.textContent = data.detail || "密码错误，请重试";
+      setAuthGateError(data.detail || "密码错误");
       return;
     }
     location.reload();
   } catch (err) {
-    if (msg) msg.textContent = "登录请求失败，请重试";
+    setAuthGateError("登录失败，请重试");
   } finally {
     if (btn) {
       btn.disabled = false;
-      btn.textContent = authGateSelectedRole === "guest" ? "以访客身份进入" : "以管理员身份进入";
+      btn.textContent = "登录";
     }
   }
 }
