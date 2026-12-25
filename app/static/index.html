@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Lumina Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261225b" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261225c" />
 </head>
 <body>
   <div class="app-shell" id="appShell">
@@ -60,9 +60,19 @@
           </svg>
           <span>模型设置</span>
         </button>
+
+        <button id="btnOpenGuestConfig" class="sidebar-nav-btn hidden" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+            <circle cx="9" cy="7" r="4" />
+            <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+            <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+          </svg>
+          <span>访客密码</span>
+        </button>
       </nav>
 
-      <div class="sidebar-section-head">
+      <div class="sidebar-section-head" id="sidebarFolderHead">
         <span>文件夹</span>
         <button id="btnSidebarNewFolder" class="sidebar-mini-add" type="button" title="新建文件夹" aria-label="新建文件夹">＋</button>
       </div>
@@ -98,6 +108,7 @@
           </div>
         </div>
         <div class="topbar-actions">
+          <span id="roleBadge" class="status-pill role-pill hidden">管理员</span>
           <span id="memoryTag" class="status-pill hidden">记忆 0 轮</span>
           <div id="engineBadge" class="status-pill">连接中…</div>
           <button id="btnLock" class="btn btn-toolbar hidden" type="button">退出</button>
@@ -176,7 +187,7 @@
                       id="btnAttach"
                       class="icon-circle-btn"
                       type="button"
-                      title="上传图片 / PDF / Word / 文本"
+                      title="上传图片 / PDF / Word / PPT / Excel / 文本"
                       aria-label="上传附件"
                     >
                       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
@@ -188,7 +199,7 @@
                       type="file"
                       multiple
                       class="hidden"
-                      accept=".png,.jpg,.jpeg,.webp,.gif,.bmp,.pdf,.docx,.txt,.md,.markdown,.py,.cpp,.c,.h,.java,.js,.json,.csv,.log"
+                      accept=".png,.jpg,.jpeg,.webp,.gif,.bmp,.pdf,.docx,.pptx,.xlsx,.txt,.md,.markdown,.py,.cpp,.c,.h,.java,.js,.json,.csv,.log"
                     />
 
                     <button id="btnComposerKb" class="composer-pill-btn" type="button" title="打开文档与图库管理">
@@ -212,6 +223,20 @@
                         <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
                       </svg>
                       <span>联网</span>
+                    </button>
+
+                    <button
+                      id="btnDeepThink"
+                      class="composer-pill-btn think-toggle-btn"
+                      type="button"
+                      aria-pressed="false"
+                      title="开启深度思考：展示可展开/收起的推理思考过程折叠面板"
+                    >
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 4.44-2.04Z" />
+                        <path d="M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-4.44-2.04Z" />
+                      </svg>
+                      <span>思考</span>
                     </button>
 
                     <!-- 仅在「检索资料」模式显示的检索策略控件 -->
@@ -318,8 +343,8 @@
       </div>
       <div class="doc-file-upload-row">
         <input id="modalFileInput" type="file" multiple class="hidden"
-          accept=".png,.jpg,.jpeg,.webp,.gif,.bmp,.pdf,.docx,.txt,.md,.markdown,.py,.cpp,.c,.h,.java,.js,.json,.csv,.log" />
-        <button id="btnModalUploadFile" class="btn btn-primary btn-mini" type="button">📁 上传本地文件入库 (PDF / Word / TXT / 图片)</button>
+          accept=".png,.jpg,.jpeg,.webp,.gif,.bmp,.pdf,.docx,.pptx,.xlsx,.txt,.md,.markdown,.py,.cpp,.c,.h,.java,.js,.json,.csv,.log" />
+        <button id="btnModalUploadFile" class="btn btn-primary btn-mini" type="button">📁 上传本地文件入库 (PDF / Word / PPT / Excel / TXT / 图片)</button>
         <span id="modalUploadHint" class="muted-text">支持多选，直接入库不触发对话</span>
       </div>
       <label class="field-label">或粘贴 Markdown 文本入库</label>
@@ -419,19 +444,52 @@
     </div>
   </div>
 
-  <div id="authGate" class="modal-backdrop hidden">
+  <div id="guestModal" class="modal-backdrop hidden">
     <div class="modal auth-modal">
       <div class="modal-header">
-        <h3>访问验证</h3>
+        <h3>访客密码与权限隔离</h3>
+        <button class="close-btn" data-close="guestModal" type="button" aria-label="关闭访客密码设置">✕</button>
       </div>
-      <p id="authGateMsg" class="modal-tip">请输入访问令牌后继续使用。</p>
-      <input id="authTokenInput" type="password" autocomplete="current-password" placeholder="访问令牌" />
+      <p id="guestModalStatus" class="modal-tip">设置独立访客密码后，访客可在登录页选择「访客」进入：无法查看或检索你的云端知识库与历史会话，且每次刷新页面均自动重置为空白新页面。</p>
+      <label class="field-label">设置或修改访客密码（不可与管理员密码相同）</label>
+      <div class="pwd-input-wrap">
+        <input id="guestTokenInput" type="password" autocomplete="new-password" placeholder="输入访客专用密码（至少 4 位）" />
+        <button id="btnToggleGuestPwd" class="pwd-eye-btn" type="button" aria-label="显示或隐藏访客密码">显示</button>
+      </div>
       <div class="modal-footer">
-        <button id="btnAuthLogin" class="btn btn-primary" type="button">进入</button>
+        <button id="btnDisableGuest" class="btn btn-ghost btn-destructive-text" type="button">关闭访客通道</button>
+        <button id="btnSaveGuestToken" class="btn btn-primary" type="button">保存访客密码</button>
       </div>
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261225b"></script>
+  <div id="authGate" class="modal-backdrop hidden">
+    <div class="modal auth-modal">
+      <div class="modal-header">
+        <h3>欢迎使用 Lumina</h3>
+      </div>
+      <p class="modal-tip">请选择登录身份并输入对应密码：</p>
+      <div class="auth-role-tabs" id="authRoleTabs" role="tablist" aria-label="选择登录身份">
+        <button class="auth-role-tab active" data-auth-role="admin" type="button" role="tab" aria-selected="true">
+          <span class="auth-role-title">管理员</span>
+          <span class="auth-role-desc">云端知识库 · 跨端同步记录</span>
+        </button>
+        <button class="auth-role-tab" data-auth-role="guest" type="button" role="tab" aria-selected="false">
+          <span class="auth-role-title">访客</span>
+          <span class="auth-role-desc">权限隔离 · 刷新即全新页面</span>
+        </button>
+      </div>
+      <p id="authGateMsg" class="modal-tip auth-role-hint">请输入管理员密码进入个人云端空间。</p>
+      <div class="pwd-input-wrap">
+        <input id="authTokenInput" type="password" autocomplete="current-password" placeholder="请输入管理员密码" />
+        <button id="btnToggleAuthPwd" class="pwd-eye-btn" type="button" aria-label="显示或隐藏密码">显示</button>
+      </div>
+      <div class="modal-footer">
+        <button id="btnAuthLogin" class="btn btn-primary auth-submit-btn" type="button">以管理员身份进入</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=20261225c"></script>
 </body>
 </html>

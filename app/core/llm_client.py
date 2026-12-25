@@ -116,10 +116,12 @@ class AsyncLLMClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
         on_token: Callable[[str], Any] | None = None,
+        on_reasoning: Callable[[str], Any] | None = None,
         enable_search: bool = False,
+        enable_thinking: bool = False,
         tracer: TraceCollector | None = None,
     ) -> LLMResponse:
-        """增量流式对话：边生成边通过 on_token 回调推送增量文本片段，兼容 Tool Call 聚合与百炼原生联网搜索."""
+        """增量流式对话：边生成边通过 on_token / on_reasoning 回调推送增量片段，兼容 Tool Call 聚合、原生联网与深度思考."""
         if tracer is not None:
             with tracer.start_span(
                 name=f"llm_stream:{self.config.model}",
@@ -127,13 +129,16 @@ class AsyncLLMClient:
                 provider=self.config.provider,
                 msg_count=len(messages),
                 web_search=enable_search,
+                thinking=enable_thinking,
             ) as span:
                 resp = await self._stream_chat_with_retry(
                     messages=messages,
                     tools=tools,
                     model_name=self.config.model,
                     on_token=on_token,
+                    on_reasoning=on_reasoning,
                     enable_search=enable_search,
+                    enable_thinking=enable_thinking,
                 )
                 span.prompt_tokens = resp.prompt_tokens
                 span.completion_tokens = resp.completion_tokens
@@ -144,7 +149,9 @@ class AsyncLLMClient:
             tools=tools,
             model_name=self.config.model,
             on_token=on_token,
+            on_reasoning=on_reasoning,
             enable_search=enable_search,
+            enable_thinking=enable_thinking,
         )
 
     async def _stream_chat_with_retry(
@@ -153,10 +160,23 @@ class AsyncLLMClient:
         tools: list[dict[str, Any]] | None,
         model_name: str,
         on_token: Callable[[str], Any] | None,
+        on_reasoning: Callable[[str], Any] | None = None,
         enable_search: bool = False,
+        enable_thinking: bool = False,
     ) -> LLMResponse:
         if self.config.provider == "mock":
             resp = await self._mock_chat(messages, tools)
+            if enable_thinking and not resp.tool_calls:
+                mock_thought = (
+                    "1. 解析用户核心问题与上下文约束；\n"
+                    "2. 核对可用工具、检索证据与公式/代码表达规范；\n"
+                    "3. 组织层次清晰、无虚构引用的最终答复。"
+                )
+                resp.reasoning_content = mock_thought
+                if on_reasoning is not None:
+                    for idx in range(0, len(mock_thought), 8):
+                        await asyncio.sleep(0.01)
+                        await _emit_token(on_reasoning, mock_thought[idx : idx + 8])
             if not resp.tool_calls and resp.content and on_token is not None:
                 for idx in range(0, len(resp.content), 6):
                     await asyncio.sleep(0.012)
@@ -171,6 +191,8 @@ class AsyncLLMClient:
         }
         if enable_search and self.config.provider == "bailian":
             payload["enable_search"] = True
+        if enable_thinking and self.config.provider == "bailian":
+            payload["enable_thinking"] = True
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
@@ -187,7 +209,9 @@ class AsyncLLMClient:
         for attempt in range(self.config.max_retries):
             emitted_any = False
             try:
-                return await self._consume_sse_once(url, body, headers, model_name, on_token)
+                return await self._consume_sse_once(
+                    url, body, headers, model_name, on_token, on_reasoning=on_reasoning
+                )
             except _StreamRetryableError as exc:
                 last_err = exc.cause
                 emitted_any = exc.emitted_any
@@ -208,6 +232,7 @@ class AsyncLLMClient:
         headers: dict[str, str],
         model_name: str,
         on_token: Callable[[str], Any] | None,
+        on_reasoning: Callable[[str], Any] | None = None,
     ) -> LLMResponse:
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
@@ -299,7 +324,10 @@ class AsyncLLMClient:
                     continue
 
                 if delta.get("reasoning_content"):
-                    reasoning_parts.append(str(delta["reasoning_content"]))
+                    r_piece = str(delta["reasoning_content"])
+                    reasoning_parts.append(r_piece)
+                    emitted_any = True
+                    await _emit_token(on_reasoning, r_piece)
 
                 raw_tcs = delta.get("tool_calls")
                 if isinstance(raw_tcs, list):

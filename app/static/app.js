@@ -1,15 +1,25 @@
 const NODES = ["planner", "executor", "critic", "reporter"];
+const GUEST_EPHEMERAL_ID = `ge-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
+let currentUserRole = null; // "admin" | "guest" | null
+let authGateSelectedRole = "admin";
+let authConfigState = { admin_configured: true, guest_configured: false };
 let currentAgentMode = localStorage.getItem("lumina-workspace-mode") === "research" ? "research" : "chat";
 let currentReportStyle = localStorage.getItem("lumina-report-style") || localStorage.getItem("deepsight-report-style") || "concise";
 let webSearchEnabled = localStorage.getItem("lumina-web-search") === "1";
-let chatHistory = []; // [{ id, role: "user"|"assistant", content: "...", quoteExcerpt?: "..." }]
+let deepThinkingEnabled = localStorage.getItem("lumina-deep-think") === "1";
+let chatHistory = []; // [{ id, role: "user"|"assistant", content: "...", quoteExcerpt?: "...", reasoning?: "...", reasoningMs?: 0 }]
 let currentSessionId = null;
 let allowKeyUpdate = true;
 const activeStreams = new Map(); // sessionId -> { sessionId, abortCtrl, reqCtx, ui, lastMetaHtml, lastBubbleHtml, deleted }
 let activeFollowUp = null; // { msgId, excerpt, fullText }
 let currentSessionUpdatedAt = 0;
 let cloudSyncReady = false;
+let adminLocalRestored = false;
+
+function isGuestRole() {
+  return currentUserRole === "guest";
+}
 
 function makeSessionId() {
   return `s-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -33,20 +43,26 @@ function normalizeChatMessage(m) {
     role: m && m.role === "user" ? "user" : "assistant",
     content: String((m && m.content) || ""),
     ...(m && m.quoteExcerpt ? { quoteExcerpt: String(m.quoteExcerpt) } : {}),
+    ...(m && m.reasoning ? { reasoning: String(m.reasoning) } : {}),
+    ...(m && m.reasoningMs ? { reasoningMs: Number(m.reasoningMs) || 0 } : {}),
   };
 }
 
 async function apiFetch(url, options = {}) {
-  const res = await fetch(url, { credentials: "same-origin", ...options });
+  const mergedHeaders = {
+    "X-Guest-Ephemeral-Id": GUEST_EPHEMERAL_ID,
+    ...(options.headers || {}),
+  };
+  const res = await fetch(url, { credentials: "same-origin", ...options, headers: mergedHeaders });
   if (res.status === 401) {
-    showAuthGate("请输入访问令牌后继续使用。");
+    loadAuthConfigAndShowGate();
     throw new Error("需要访问令牌");
   }
   if (res.status === 403 && !String(url).includes("/api/config/apikey")) {
     const data = await res.clone().json().catch(() => null);
     const detail = data && data.detail ? String(data.detail) : "";
     if (detail.includes("ACCESS_TOKEN")) {
-      showAuthGate(detail);
+      loadAuthConfigAndShowGate(detail);
       throw new Error(detail);
     }
   }
@@ -75,6 +91,8 @@ const elComposerModelText = document.getElementById("composerModelText");
 const elBtnComposerModel = document.getElementById("btnComposerModel");
 const elBtnComposerKb = document.getElementById("btnComposerKb");
 const elBtnWebSearch = document.getElementById("btnWebSearch");
+const elBtnDeepThink = document.getElementById("btnDeepThink");
+const elRoleBadge = document.getElementById("roleBadge");
 const elAppShell = document.getElementById("appShell");
 const elSessionOverlay = document.getElementById("sessionOverlay");
 const elSidebarFolderList = document.getElementById("sidebarFolderList");
@@ -195,13 +213,18 @@ function readLocalSessions() {
   }
 }
 
-let sessionsCache = readLocalSessions();
+let sessionsCache = [];
 
 function readSessions() {
+  if (currentUserRole !== "admin") return [];
   return sessionsCache;
 }
 
 function writeSessions(sessions) {
+  if (currentUserRole !== "admin") {
+    sessionsCache = [];
+    return;
+  }
   sessionsCache = Array.isArray(sessions) ? sessions.slice(0, MAX_SESSIONS) : [];
   try {
     localStorage.setItem(SESSION_LIST_KEY, JSON.stringify(sessionsCache));
@@ -209,7 +232,7 @@ function writeSessions(sessions) {
 }
 
 async function saveSessionToCloud(record) {
-  if (!record || !record.id) return;
+  if (currentUserRole !== "admin" || !record || !record.id) return;
   try {
     await apiFetch(`/api/sessions/${encodeURIComponent(record.id)}`, {
       method: "PUT",
@@ -226,7 +249,7 @@ async function saveSessionToCloud(record) {
 }
 
 async function deleteSessionFromCloud(sessionId) {
-  if (!sessionId) return;
+  if (currentUserRole !== "admin" || !sessionId) return;
   try {
     await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
       method: "DELETE",
@@ -235,6 +258,7 @@ async function deleteSessionFromCloud(sessionId) {
 }
 
 async function syncCloudSessions({ reloadActive = false } = {}) {
+  if (currentUserRole !== "admin") return;
   try {
     let remoteSessions = [];
     if (localStorage.getItem(CLOUD_MIGRATED_KEY) !== "1") {
@@ -301,6 +325,9 @@ function formatSessionTime(ts) {
 }
 
 function persistCurrentSession() {
+  if (currentUserRole !== "admin") {
+    return;
+  }
   const sessions = [...readSessions()];
   if (!chatHistory.length) {
     if (currentSessionId) {
@@ -331,6 +358,8 @@ function persistCurrentSession() {
       role: m.role,
       content: m.content,
       ...(m.quoteExcerpt ? { quoteExcerpt: m.quoteExcerpt } : {}),
+      ...(m.reasoning ? { reasoning: m.reasoning } : {}),
+      ...(m.reasoningMs ? { reasoningMs: m.reasoningMs } : {}),
     })),
   };
   const idx = sessions.findIndex((s) => s.id === currentSessionId);
@@ -346,6 +375,11 @@ function persistCurrentSession() {
 function renderSessionList() {
   const list = document.getElementById("sessionList");
   if (!list) return;
+  if (isGuestRole()) {
+    if (elSessionCountMeta) elSessionCountMeta.textContent = "临时";
+    list.innerHTML = `<div class="session-empty">访客模式不保留历史记录<br/>每次进入或刷新均为全新页面</div>`;
+    return;
+  }
   const allSessions = readSessions().sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   if (elSessionCountMeta) elSessionCountMeta.textContent = String(allSessions.length);
   const kw = sessionSearchQuery.trim().toLowerCase();
@@ -509,12 +543,36 @@ function attachAssistantActions(row, { msgId = "", content = "", retryQuery = ""
   syncFollowUpButtonStates();
 }
 
-function appendAssistantBubble(text, msgId = "") {
+function buildThinkPanelHtml(reasoningText, { isThinking = false, reasoningMs = 0, open = false } = {}) {
+  if (!reasoningText) return "";
+  const sec = reasoningMs > 0 ? `（用时 ${(reasoningMs / 1000).toFixed(1)} 秒）` : "";
+  const label = isThinking ? "💭 正在深度思考…" : `💭 已深度思考${sec}`;
+  return `
+    <details class="think-panel${isThinking ? " is-thinking" : ""}"${open ? " open" : ""}>
+      <summary class="think-summary">
+        <span class="think-summary-left"><span class="think-dot"></span><span>${escapeHtml(label)}</span></span>
+        <span class="think-chevron">▸</span>
+      </summary>
+      <div class="think-body">${escapeHtml(reasoningText)}</div>
+    </details>
+  `;
+}
+
+function renderReplyWithThinking(replyMd, reasoningText = "", { isThinking = false, reasoningMs = 0, openThink = false, withCursor = false } = {}) {
+  const thinkHtml = buildThinkPanelHtml(reasoningText, { isThinking, reasoningMs, open: openThink });
+  let bodyHtml = replyMd ? renderMarkdown(replyMd) : (isThinking ? "" : "");
+  if (withCursor) {
+    bodyHtml = injectStreamCursor(bodyHtml);
+  }
+  return `${thinkHtml}${bodyHtml}`;
+}
+
+function appendAssistantBubble(text, msgId = "", reasoning = "", reasoningMs = 0) {
   const row = document.createElement("div");
   row.className = "msg-row assistant";
   row.innerHTML = `
     <div class="msg-meta">Lumina Agent</div>
-    <div class="msg-bubble md-content">${renderMarkdown(text)}</div>
+    <div class="msg-bubble md-content">${renderReplyWithThinking(text, reasoning, { reasoningMs, openThink: false })}</div>
   `;
   attachAssistantActions(row, { msgId, content: text });
   elChatStream.appendChild(row);
@@ -546,14 +604,19 @@ function loadSession(id, { closeDrawer = true } = {}) {
   elChatStream.innerHTML = "";
   for (const msg of chatHistory) {
     if (msg.role === "user") appendUserBubble(msg.content, [], [], msg.quoteExcerpt || "", msg.id);
-    else appendAssistantBubble(msg.content, msg.id);
+    else appendAssistantBubble(msg.content, msg.id, msg.reasoning || "", msg.reasoningMs || 0);
   }
   const live = activeStreams.get(id);
   if (live) {
     const attachedUI = createAssistantPlaceholder();
     if (live.lastMetaHtml) attachedUI.meta.innerHTML = live.lastMetaHtml;
-    if (live.reqCtx.streamedText) {
-      attachedUI.bubble.innerHTML = injectStreamCursor(renderMarkdown(live.reqCtx.streamedText));
+    if (live.reqCtx.streamedText || live.reqCtx.reasoningText) {
+      const stillThinking = Boolean(live.reqCtx.reasoningText && !live.reqCtx.streamedText);
+      attachedUI.bubble.innerHTML = renderReplyWithThinking(
+        live.reqCtx.streamedText,
+        live.reqCtx.reasoningText,
+        { isThinking: stillThinking, openThink: stillThinking, withCursor: !stillThinking }
+      );
     } else if (live.lastBubbleHtml) {
       attachedUI.bubble.innerHTML = live.lastBubbleHtml;
     }
@@ -566,12 +629,29 @@ function loadSession(id, { closeDrawer = true } = {}) {
   updateMemoryCounter();
   resetDagUI();
   resetEvidencePanel();
-  localStorage.setItem(ACTIVE_SESSION_KEY, id);
+  if (currentUserRole === "admin") {
+    localStorage.setItem(ACTIVE_SESSION_KEY, id);
+  }
   renderSessionList();
   if (closeDrawer) closeSessionDrawer();
 }
 
 function startNewSession() {
+  if (isGuestRole()) {
+    stopGeneration();
+    clearFollowUp();
+    currentSessionId = null;
+    currentSessionUpdatedAt = 0;
+    chatHistory = [];
+    setRunButtonStreaming(false);
+    updateMemoryCounter();
+    resetDagUI();
+    resetEvidencePanel();
+    showWelcome();
+    renderSessionList();
+    closeSessionDrawer();
+    return;
+  }
   if (chatHistory.length && currentSessionId) {
     persistCurrentSession();
   }
@@ -657,14 +737,334 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
+const LATEX_SYMBOLS = {
+  alpha: "α", beta: "β", gamma: "γ", delta: "δ", epsilon: "ϵ", varepsilon: "ε",
+  zeta: "ζ", eta: "η", theta: "θ", vartheta: "ϑ", iota: "ι", kappa: "κ",
+  lambda: "λ", mu: "μ", nu: "ν", xi: "ξ", pi: "π", rho: "ρ", sigma: "σ",
+  tau: "τ", upsilon: "υ", phi: "ϕ", varphi: "φ", chi: "χ", psi: "ψ", omega: "ω",
+  Gamma: "Γ", Delta: "Δ", Theta: "Θ", Lambda: "Λ", Xi: "Ξ", Pi: "Π",
+  Sigma: "Σ", Upsilon: "Υ", Phi: "Φ", Psi: "Ψ", Omega: "Ω",
+  times: "×", cdot: "·", div: "÷", pm: "±", mp: "∓", ast: "∗", star: "⋆",
+  leq: "≤", le: "≤", geq: "≥", ge: "≥", neq: "≠", ne: "≠", approx: "≈",
+  equiv: "≡", sim: "∼", simeq: "≃", propto: "∝", ll: "≪", gg: "≫",
+  infty: "∞", partial: "∂", nabla: "∇", ell: "ℓ", hbar: "ℏ",
+  in: "∈", notin: "∉", ni: "∋", subset: "⊂", supset: "⊃",
+  subseteq: "⊆", supseteq: "⊇", cup: "∪", cap: "∩", setminus: "∖",
+  emptyset: "∅", varnothing: "∅", forall: "∀", exists: "∃", neg: "¬",
+  land: "∧", lor: "∨", oplus: "⊕", otimes: "⊗", perp: "⊥", parallel: "∥",
+  to: "→", rightarrow: "→", leftarrow: "←", leftrightarrow: "↔",
+  Rightarrow: "⇒", Leftarrow: "⇐", Leftrightarrow: "⇔",
+  implies: "⟹", iff: "⟺", mapsto: "↦", uparrow: "↑", downarrow: "↓",
+  cdots: "⋯", ldots: "…", dots: "…", vdots: "⋮", ddots: "⋱",
+  angle: "∠", triangle: "△", degree: "°", circ: "∘", prime: "′",
+};
+
+const LATEX_BIG_OPS = {
+  sum: "∑", prod: "∏", coprod: "∐", int: "∫", iint: "∬", iiint: "∭",
+  oint: "∮", bigcup: "⋃", bigcap: "⋂", bigoplus: "⨁", bigotimes: "⨂",
+};
+
+const LATEX_FUNCS = new Set([
+  "log", "ln", "lg", "exp", "sin", "cos", "tan", "cot", "sec", "csc",
+  "arcsin", "arccos", "arctan", "sinh", "cosh", "tanh",
+  "lim", "max", "min", "sup", "inf", "arg", "det", "dim", "ker", "rank",
+  "deg", "gcd", "lcm", "mod", "bmod", "Pr", "hom",
+]);
+
+const BLACKBOARD_MAP = {
+  R: "ℝ", N: "ℕ", Z: "ℤ", Q: "ℚ", C: "ℂ", E: "𝔼", P: "ℙ", F: "𝔽", H: "ℍ", I: "𝕀",
+};
+
+function readLatexGroup(src, pos) {
+  let i = pos;
+  while (i < src.length && /\s/.test(src[i])) i += 1;
+  if (i >= src.length) return { text: "", next: i };
+  if (src[i] === "{") {
+    let depth = 1;
+    let j = i + 1;
+    while (j < src.length && depth > 0) {
+      if (src[j] === "\\" && j + 1 < src.length) {
+        j += 2;
+        continue;
+      }
+      if (src[j] === "{") depth += 1;
+      else if (src[j] === "}") depth -= 1;
+      j += 1;
+    }
+    return { text: src.slice(i + 1, Math.max(i + 1, j - 1)), next: j };
+  }
+  if (src[i] === "\\") {
+    let j = i + 1;
+    if (j < src.length && /[A-Za-z]/.test(src[j])) {
+      while (j < src.length && /[A-Za-z]/.test(src[j])) j += 1;
+    } else if (j < src.length) {
+      j += 1;
+    }
+    return { text: src.slice(i, j), next: j };
+  }
+  return { text: src[i], next: i + 1 };
+}
+
+function renderLatexMatrix(envName, body) {
+  const delims = {
+    pmatrix: ["(", ")"],
+    bmatrix: ["[", "]"],
+    Bmatrix: ["{", "}"],
+    vmatrix: ["|", "|"],
+    Vmatrix: ["‖", "‖"],
+    cases: ["{", ""],
+    matrix: ["", ""],
+    aligned: ["", ""],
+    align: ["", ""],
+  };
+  const [ld, rd] = delims[envName] || ["", ""];
+  const rawRows = body.split(/\\\\/).map((r) => r.trim()).filter(Boolean);
+  const trs = rawRows.map((r) => {
+    const cols = r.split("&").map((c) => `<td>${renderLatexMath(c.trim())}</td>`).join("");
+    return `<tr>${cols}</tr>`;
+  }).join("");
+  return `<span class="m-matrix-wrap">${ld ? `<span class="m-delim">${escapeHtml(ld)}</span>` : ""}<table class="m-matrix"><tbody>${trs}</tbody></table>${rd ? `<span class="m-delim">${escapeHtml(rd)}</span>` : ""}</span>`;
+}
+
+function renderLatexMath(rawTex) {
+  const src = String(rawTex || "").trim();
+  if (!src) return "";
+  let out = "";
+  let i = 0;
+
+  while (i < src.length) {
+    const ch = src[i];
+    if (/\s/.test(ch)) {
+      out += " ";
+      while (i < src.length && /\s/.test(src[i])) i += 1;
+      continue;
+    }
+
+    if (ch === "{") {
+      const grp = readLatexGroup(src, i);
+      out += renderLatexMath(grp.text);
+      i = grp.next;
+      continue;
+    }
+
+    if (ch === "^" || ch === "_") {
+      let supText = null;
+      let subText = null;
+      while (i < src.length && (src[i] === "^" || src[i] === "_")) {
+        const kind = src[i];
+        const grp = readLatexGroup(src, i + 1);
+        if (kind === "^") supText = grp.text;
+        else subText = grp.text;
+        i = grp.next;
+        while (i < src.length && /\s/.test(src[i])) i += 1;
+      }
+      if (supText !== null && subText !== null) {
+        out += `<span class="m-scripts"><span>${renderLatexMath(supText)}</span><span>${renderLatexMath(subText)}</span></span>`;
+      } else if (supText !== null) {
+        out += `<sup>${renderLatexMath(supText)}</sup>`;
+      } else if (subText !== null) {
+        out += `<sub>${renderLatexMath(subText)}</sub>`;
+      }
+      continue;
+    }
+
+    if (ch === "\\") {
+      if (i + 1 >= src.length) break;
+      const nextCh = src[i + 1];
+      if (!/[A-Za-z]/.test(nextCh)) {
+        if (nextCh === "{" || nextCh === "}" || nextCh === "%" || nextCh === "_" || nextCh === "$") {
+          out += escapeHtml(nextCh);
+        } else if (nextCh === "|") {
+          out += "‖";
+        } else if (nextCh === "," || nextCh === ";" || nextCh === ":" || nextCh === " ") {
+          out += "&thinsp;";
+        } else if (nextCh === "\\") {
+          out += "<br/>";
+        }
+        i += 2;
+        continue;
+      }
+
+      let j = i + 1;
+      while (j < src.length && /[A-Za-z]/.test(src[j])) j += 1;
+      const cmd = src.slice(i + 1, j);
+      i = j;
+
+      if (cmd === "left" || cmd === "right") {
+        while (i < src.length && /\s/.test(src[i])) i += 1;
+        if (src.slice(i, i + 2) === "\\{" || src.slice(i, i + 2) === "\\}") {
+          out += escapeHtml(src[i + 1]);
+          i += 2;
+        } else if (src.slice(i, i + 2) === "\\|") {
+          out += "‖";
+          i += 2;
+        } else if (i < src.length) {
+          if (src[i] !== ".") out += escapeHtml(src[i]);
+          i += 1;
+        }
+        continue;
+      }
+
+      if (cmd === "begin") {
+        const envGrp = readLatexGroup(src, i);
+        const envName = envGrp.text.trim();
+        const endTag = `\\end{${envName}}`;
+        const endPos = src.indexOf(endTag, envGrp.next);
+        if (endPos >= 0) {
+          const inner = src.slice(envGrp.next, endPos);
+          out += renderLatexMatrix(envName, inner);
+          i = endPos + endTag.length;
+          continue;
+        }
+      }
+
+      if (cmd === "frac" || cmd === "dfrac" || cmd === "tfrac" || cmd === "cfrac") {
+        const num = readLatexGroup(src, i);
+        const den = readLatexGroup(src, num.next);
+        out += `<span class="m-frac"><span class="m-num">${renderLatexMath(num.text)}</span><span class="m-den">${renderLatexMath(den.text)}</span></span>`;
+        i = den.next;
+        continue;
+      }
+
+      if (cmd === "binom") {
+        const top = readLatexGroup(src, i);
+        const bot = readLatexGroup(src, top.next);
+        out += `<span class="m-matrix-wrap"><span class="m-delim">(</span><span class="m-scripts" style="font-size:0.9em"><span>${renderLatexMath(top.text)}</span><span>${renderLatexMath(bot.text)}</span></span><span class="m-delim">)</span></span>`;
+        i = bot.next;
+        continue;
+      }
+
+      if (cmd === "sqrt") {
+        let rootHtml = "";
+        while (i < src.length && /\s/.test(src[i])) i += 1;
+        if (src[i] === "[") {
+          const closeIdx = src.indexOf("]", i + 1);
+          if (closeIdx > i) {
+            rootHtml = `<span class="m-sqrt-root">${renderLatexMath(src.slice(i + 1, closeIdx))}</span>`;
+            i = closeIdx + 1;
+          }
+        }
+        const rad = readLatexGroup(src, i);
+        out += `<span class="m-sqrt">${rootHtml}<span class="m-sqrt-sign">√</span><span class="m-radicand">${renderLatexMath(rad.text)}</span></span>`;
+        i = rad.next;
+        continue;
+      }
+
+      if (cmd === "text" || cmd === "textrm" || cmd === "mathrm" || cmd === "operatorname") {
+        const grp = readLatexGroup(src, i);
+        out += `<span class="m-text">${escapeHtml(grp.text)}</span>`;
+        i = grp.next;
+        continue;
+      }
+
+      if (cmd === "mathbf" || cmd === "boldsymbol" || cmd === "bm") {
+        const grp = readLatexGroup(src, i);
+        out += `<span class="m-bf">${renderLatexMath(grp.text)}</span>`;
+        i = grp.next;
+        continue;
+      }
+
+      if (cmd === "mathbb") {
+        const grp = readLatexGroup(src, i);
+        const rawKey = grp.text.trim();
+        out += `<span class="m-bf">${escapeHtml(BLACKBOARD_MAP[rawKey] || rawKey)}</span>`;
+        i = grp.next;
+        continue;
+      }
+
+      if (cmd === "mathcal") {
+        const grp = readLatexGroup(src, i);
+        out += `<span class="m-cal">${escapeHtml(grp.text.trim())}</span>`;
+        i = grp.next;
+        continue;
+      }
+
+      if (cmd === "overline" || cmd === "bar") {
+        const grp = readLatexGroup(src, i);
+        out += `<span class="m-overline">${renderLatexMath(grp.text)}</span>`;
+        i = grp.next;
+        continue;
+      }
+
+      if (cmd === "hat" || cmd === "widehat" || cmd === "tilde" || cmd === "widetilde" || cmd === "vec" || cmd === "dot") {
+        const marks = { hat: "^", widehat: "^", tilde: "~", widetilde: "~", vec: "→", dot: "˙" };
+        const grp = readLatexGroup(src, i);
+        out += `<span class="m-accent-wrap"><span class="m-accent-mark">${marks[cmd]}</span><span>${renderLatexMath(grp.text)}</span></span>`;
+        i = grp.next;
+        continue;
+      }
+
+      if (cmd === "quad" || cmd === "qquad") {
+        out += cmd === "qquad" ? "&emsp;&emsp;" : "&emsp;";
+        continue;
+      }
+
+      if (LATEX_BIG_OPS[cmd]) {
+        out += `<span class="m-op">${LATEX_BIG_OPS[cmd]}</span>`;
+        continue;
+      }
+
+      if (LATEX_FUNCS.has(cmd)) {
+        out += `<span class="m-fn">${escapeHtml(cmd)}</span>`;
+        continue;
+      }
+
+      if (LATEX_SYMBOLS[cmd]) {
+        out += LATEX_SYMBOLS[cmd];
+        continue;
+      }
+
+      out += `<span class="m-fn">${escapeHtml(cmd)}</span>`;
+      continue;
+    }
+
+    if (/[A-Za-z]/.test(ch)) {
+      out += `<span class="m-var">${ch}</span>`;
+    } else if (/[0-9]/.test(ch)) {
+      let k = i;
+      while (k < src.length && /[0-9.]/.test(src[k])) k += 1;
+      out += `<span class="m-num-lit">${escapeHtml(src.slice(i, k))}</span>`;
+      i = k;
+      continue;
+    } else if (ch === "-") {
+      out += "−";
+    } else {
+      out += escapeHtml(ch);
+    }
+    i += 1;
+  }
+  return out;
+}
+
 function formatInline(text) {
-  let s = escapeHtml(text);
+  let rawStr = String(text || "");
   const codeSlots = [];
-  s = s.replace(/`([^`]+)`/g, (_, code) => {
+  const mathSlots = [];
+
+  // 1. 先保护行内代码 `...`，防止代码里的 $ 或 []() 被误解析
+  rawStr = rawStr.replace(/`([^`]+)`/g, (_, code) => {
     const token = `\u0000CODE${codeSlots.length}\u0000`;
-    codeSlots.push(`<code>${code}</code>`);
+    codeSlots.push(`<code>${escapeHtml(code)}</code>`);
     return token;
   });
+
+  // 2. 提取并渲染行内/单行数学公式 $$...$$、\[...\]、\(...\)、$...$（忽略 $100 货币写法）
+  rawStr = rawStr.replace(/\$\$([^$]+)\$\$|\\\[([\s\S]+?)\\\]/g, (_, m1, m2) => {
+    const token = `\u0000MATH${mathSlots.length}\u0000`;
+    mathSlots.push(`<div class="math-display">${renderLatexMath(m1 || m2)}</div>`);
+    return token;
+  });
+  rawStr = rawStr.replace(/\\\((.+?)\\\)|\$(?!\s)([^$\n]+?)(?<!\s)\$/g, (full, p1, p2) => {
+    const expr = p1 !== undefined ? p1 : p2;
+    if (p2 !== undefined && /^[0-9,.]+$/.test(expr)) {
+      return full;
+    }
+    const token = `\u0000MATH${mathSlots.length}\u0000`;
+    mathSlots.push(`<span class="math-inline">${renderLatexMath(expr)}</span>`);
+    return token;
+  });
+
+  let s = escapeHtml(rawStr);
   // 支持报告内直接渲染 ![标题](/uploads/xxx.png) 图片陈列
   s = s.replace(/!\[([^\]]*)\]\(((?:\/uploads\/|\/assets\/)[A-Za-z0-9_./-]+)\)/g, (_, alt, url) => {
     return `<img class="inline-report-img" src="${url}" alt="${alt}" />`;
@@ -678,7 +1078,13 @@ function formatInline(text) {
   s = s.replace(/\[((?:DOC|IMG|USR|WEB)-[A-Za-z0-9_#-]+)\]/g, (_, cid) => {
     return `<span class="cite-pill" data-cid="${cid}" title="点击查看关联证据">[${cid}]</span>`;
   });
+  s = s.replace(/\u0000MATH(\d+)\u0000/g, (_, idx) => mathSlots[Number(idx)] || "");
   return s.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeSlots[Number(idx)] || "");
+}
+
+function buildCodeBlockHtml(lang, codeText) {
+  const safeLang = escapeHtml(lang || "code");
+  return `<div class="code-block-wrap"><div class="code-block-head"><span class="code-lang">${safeLang}</span><button class="code-copy-btn" type="button" data-copy-code="1" title="仅复制这段代码">复制代码</button></div><pre class="code-block"><code>${escapeHtml(codeText)}</code></pre></div>`;
 }
 
 function renderMarkdown(md) {
@@ -687,7 +1093,11 @@ function renderMarkdown(md) {
   let inUl = false;
   let inOl = false;
   let inCode = false;
+  let codeLang = "code";
   let codeBuf = [];
+  let inMathBlock = false;
+  let mathEndToken = "$$";
+  let mathBuf = [];
   let tableRows = [];
 
   const flushTable = () => {
@@ -716,14 +1126,17 @@ function renderMarkdown(md) {
   };
 
   for (const raw of lines) {
-    if (raw.trim().startsWith("```")) {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("```")) {
       if (!inCode) {
         closeBlocks();
         inCode = true;
+        codeLang = trimmed.slice(3).trim().split(/\s+/)[0] || "code";
         codeBuf = [];
       } else {
-        html.push(`<pre class="code-block"><code>${escapeHtml(codeBuf.join("\n"))}</code></pre>`);
+        html.push(buildCodeBlockHtml(codeLang, codeBuf.join("\n")));
         inCode = false;
+        codeLang = "code";
         codeBuf = [];
       }
       continue;
@@ -733,7 +1146,25 @@ function renderMarkdown(md) {
       continue;
     }
 
-    const line = raw.trim();
+    if (!inMathBlock && (trimmed === "$$" || trimmed === "\\[")) {
+      closeBlocks();
+      inMathBlock = true;
+      mathEndToken = trimmed === "$$" ? "$$" : "\\]";
+      mathBuf = [];
+      continue;
+    }
+    if (inMathBlock) {
+      if (trimmed === mathEndToken) {
+        html.push(`<div class="math-display">${renderLatexMath(mathBuf.join(" "))}</div>`);
+        inMathBlock = false;
+        mathBuf = [];
+      } else {
+        mathBuf.push(raw);
+      }
+      continue;
+    }
+
+    const line = trimmed;
     if (!line) {
       closeBlocks();
       continue;
@@ -749,6 +1180,9 @@ function renderMarkdown(md) {
     if (/^---+$/.test(line)) {
       closeBlocks();
       html.push("<hr/>");
+    } else if ((line.startsWith("$$") && line.endsWith("$$") && line.length > 4) || (line.startsWith("\\[") && line.endsWith("\\]") && line.length > 4)) {
+      closeBlocks();
+      html.push(`<div class="math-display">${renderLatexMath(line.slice(2, -2))}</div>`);
     } else if (line.startsWith("# ")) {
       closeBlocks();
       html.push(`<h3>${formatInline(line.slice(2))}</h3>`);
@@ -778,17 +1212,58 @@ function renderMarkdown(md) {
     }
   }
   if (inCode && codeBuf.length) {
-    html.push(`<pre class="code-block"><code>${escapeHtml(codeBuf.join("\n"))}</code></pre>`);
+    html.push(buildCodeBlockHtml(codeLang, codeBuf.join("\n")));
+  }
+  if (inMathBlock && mathBuf.length) {
+    html.push(`<div class="math-display">${renderLatexMath(mathBuf.join(" "))}</div>`);
   }
   closeBlocks();
   return html.join("\n");
 }
 
-function updateMemoryCounter() {
-  const turns = chatHistory.filter((m) => m.role === "assistant").length;
-  if (elMemoryTag) {
-    elMemoryTag.textContent = `记忆 ${turns} 轮`;
-    elMemoryTag.classList.toggle("hidden", turns === 0);
+function applyRoleUI(role, data) {
+  currentUserRole = role === "guest" ? "guest" : "admin";
+  const isGuest = currentUserRole === "guest";
+  document.body.classList.toggle("is-guest-mode", isGuest);
+
+  if (elRoleBadge) {
+    elRoleBadge.classList.remove("hidden", "is-admin", "is-guest");
+    elRoleBadge.classList.add(isGuest ? "is-guest" : "is-admin");
+    elRoleBadge.textContent = isGuest ? "访客 · 刷新即清空" : "管理员";
+  }
+
+  const elIngestNav = document.getElementById("btnOpenIngest");
+  const elGuestNav = document.getElementById("btnOpenGuestConfig");
+  const elFolderHead = document.getElementById("sidebarFolderHead");
+  const elSearchBtn = document.getElementById("btnSearchSessions");
+  const elSyncNote = document.getElementById("sidebarSyncNote");
+
+  if (elIngestNav) elIngestNav.classList.toggle("hidden", isGuest);
+  if (elBtnComposerKb) elBtnComposerKb.classList.toggle("hidden", isGuest);
+  if (elGuestNav) elGuestNav.classList.toggle("hidden", isGuest);
+  if (elFolderHead) elFolderHead.classList.toggle("hidden", isGuest);
+  if (elSidebarFolderList) elSidebarFolderList.classList.toggle("hidden", isGuest);
+  if (elSearchBtn) elSearchBtn.classList.toggle("hidden", isGuest);
+  if (isGuest && elSessionSearchWrap) elSessionSearchWrap.classList.add("hidden");
+
+  if (elSyncNote) {
+    elSyncNote.textContent = isGuest
+      ? "访客隔离空间：无法访问管理员数据，刷新即重置为全新页面。"
+      : "管理员空间：知识库与会话均持久化于云端，手机与电脑实时互通。";
+  }
+
+  if (isGuest) {
+    sessionsCache = [];
+    renderSessionList();
+  } else if (!adminLocalRestored) {
+    adminLocalRestored = true;
+    sessionsCache = readLocalSessions();
+    const activeId = localStorage.getItem(ACTIVE_SESSION_KEY);
+    if (!chatHistory.length && activeId && sessionsCache.some((s) => s.id === activeId)) {
+      loadSession(activeId, { closeDrawer: false });
+    } else {
+      renderSessionList();
+    }
   }
 }
 
@@ -797,6 +1272,7 @@ async function refreshStatus() {
     const res = await apiFetch("/api/status");
     const data = await res.json();
     hideAuthGate();
+    applyRoleUI(data.role || "admin", data);
     if (data.is_live_llm) {
       elEngineBadge.textContent = `真实模型 · ${data.model}`;
       elEngineBadge.classList.add("live");
@@ -806,13 +1282,19 @@ async function refreshStatus() {
       elEngineBadge.classList.remove("live");
       if (elComposerModelText) elComposerModelText.textContent = "离线 Mock";
     }
-    syncFolderSelectors(data.folders || []);
-    allowKeyUpdate = data.allow_key_update !== false;
+    syncFolderSelectors(isGuestRole() ? [] : (data.folders || []));
+    allowKeyUpdate = !isGuestRole() && data.allow_key_update !== false;
     const keyBtn = document.getElementById("btnOpenKey");
     if (keyBtn) keyBtn.classList.toggle("hidden", !allowKeyUpdate);
     const lockBtn = document.getElementById("btnLock");
-    if (lockBtn) lockBtn.classList.toggle("hidden", !data.auth_required);
-    if (!cloudSyncReady) {
+    if (lockBtn) lockBtn.classList.toggle("hidden", !data.auth_required && !isGuestRole());
+    const guestTip = document.getElementById("guestModalStatus");
+    if (guestTip && !isGuestRole()) {
+      guestTip.textContent = data.guest_configured
+        ? "当前状态：✅ 访客通道已开启。访客仅能使用隔离临时页面，无法查看管理员知识库与聊天记录。"
+        : "当前状态：⚪ 访客通道未开启。设置下方访客密码后，访客即可在登录页选择「访客」进入。";
+    }
+    if (!isGuestRole() && !cloudSyncReady) {
       cloudSyncReady = true;
       await syncCloudSessions({ reloadActive: true });
     }
@@ -1073,7 +1555,7 @@ function isChatNearBottom() {
 function injectStreamCursor(renderedHtml) {
   const cursor = '<span class="stream-cursor" aria-hidden="true"></span>';
   if (!renderedHtml) return cursor;
-  const match = renderedHtml.match(/(<\/(?:p|li|h3|h4|blockquote)>|<\/code><\/pre>)\s*$/);
+  const match = renderedHtml.match(/(<\/(?:p|li|h3|h4|blockquote)>|<\/code><\/pre><\/div>|<\/code><\/pre>)\s*$/);
   if (match && match.index !== undefined) {
     return renderedHtml.slice(0, match.index) + cursor + renderedHtml.slice(match.index);
   }
@@ -1120,6 +1602,9 @@ async function runAgentRequest({
     quoteExcerpt,
     userMsgId,
     streamedText: "",
+    reasoningText: "",
+    reasoningStartedAt: 0,
+    reasoningMs: 0,
     finalized: false,
     rafId: 0,
   };
@@ -1150,6 +1635,7 @@ async function runAgentRequest({
         report_style: currentReportStyle,
         folder: elResearchFolderSelect ? elResearchFolderSelect.value : "",
         web_search: webSearchEnabled,
+        deep_thinking: deepThinkingEnabled,
         max_iterations: 2,
         history: payloadHistory,
         attachments: attachmentIds,
@@ -1185,12 +1671,17 @@ async function runAgentRequest({
     if (isAborted) {
       if (!reqCtx.finalized) {
         const partial = reqCtx.streamedText.trim();
-        if (partial) {
+        const partialReason = reqCtx.reasoningText.trim();
+        if (partial || partialReason) {
+          const finalPartial = partial || "（思考过程中已手动停止生成）";
           if (viewing && streamState.ui) {
             uiAppendStoppedTag(streamState.ui);
-            streamState.ui.bubble.innerHTML = renderMarkdown(partial);
+            streamState.ui.bubble.innerHTML = renderReplyWithThinking(finalPartial, partialReason, {
+              reasoningMs: reqCtx.reasoningMs,
+              openThink: !partial,
+            });
           }
-          finalizeAssistantReply(streamState, partial);
+          finalizeAssistantReply(streamState, finalPartial, partialReason, reqCtx.reasoningMs);
         } else if (viewing && streamState.ui) {
           streamState.ui.meta.innerHTML = `<span class="route-tag stopped">⏹ 已停止生成</span>`;
           streamState.ui.bubble.innerHTML = `<span class="muted-text">已取消本次生成。</span>`;
@@ -1302,7 +1793,7 @@ async function sendMessage() {
   });
 }
 
-function finalizeAssistantReply(streamState, replyMarkdown) {
+function finalizeAssistantReply(streamState, replyMarkdown, reasoningText = "", reasoningMs = 0) {
   const { reqCtx, sessionId } = streamState;
   if (reqCtx.finalized || streamState.deleted) return;
   reqCtx.finalized = true;
@@ -1310,11 +1801,15 @@ function finalizeAssistantReply(streamState, replyMarkdown) {
     cancelAnimationFrame(reqCtx.rafId);
     reqCtx.rafId = 0;
   }
+  const cleanReasoning = String(reasoningText || reqCtx.reasoningText || "").trim();
+  const cleanReasoningMs = Number(reasoningMs || reqCtx.reasoningMs || 0);
   const assistantMsgId = makeMsgId();
   const assistantMsg = {
     id: assistantMsgId,
     role: "assistant",
     content: replyMarkdown,
+    ...(cleanReasoning ? { reasoning: cleanReasoning } : {}),
+    ...(cleanReasoning && cleanReasoningMs > 0 ? { reasoningMs: cleanReasoningMs } : {}),
   };
 
   if (currentSessionId === sessionId) {
@@ -1329,6 +1824,10 @@ function finalizeAssistantReply(streamState, replyMarkdown) {
     }
     updateMemoryCounter();
     persistCurrentSession();
+    return;
+  }
+
+  if (isGuestRole()) {
     return;
   }
 
@@ -1355,7 +1854,15 @@ function scheduleStreamRender(streamState) {
     reqCtx.rafId = 0;
     if (reqCtx.finalized || currentSessionId !== sessionId || !streamState.ui) return;
     const stickBottom = isChatNearBottom();
-    streamState.ui.bubble.innerHTML = injectStreamCursor(renderMarkdown(reqCtx.streamedText));
+    const stillThinking = Boolean(reqCtx.reasoningText && !reqCtx.streamedText);
+    const existingThink = streamState.ui.bubble.querySelector("details.think-panel");
+    const keepOpen = stillThinking || Boolean(existingThink && existingThink.dataset.userToggled === "1" && existingThink.open);
+    streamState.ui.bubble.innerHTML = renderReplyWithThinking(reqCtx.streamedText, reqCtx.reasoningText, {
+      isThinking: stillThinking,
+      reasoningMs: reqCtx.reasoningMs,
+      openThink: keepOpen,
+      withCursor: !stillThinking,
+    });
     if (stickBottom) {
       elChatStream.scrollTop = elChatStream.scrollHeight;
     }
@@ -1369,40 +1876,57 @@ function handleStreamEvent(ev, streamState) {
 
   if (ev.type === "route_decision") {
     const webBadge = ev.web_search ? `<span class="route-tag web">🌐 联网</span>` : "";
+    const thinkBadge = ev.deep_thinking ? `<span class="route-tag think">💭 深度思考</span>` : "";
     if (ev.route === "chat") {
-      streamState.lastMetaHtml = `<span class="route-tag chat">💬 对话模式</span>${webBadge}<span class="muted-text">${escapeHtml(ev.reason)}</span>`;
-      if (!reqCtx.streamedText) {
-        streamState.lastBubbleHtml = `<span class="muted-text">${ev.web_search ? "正在联网检索并生成回复…" : "正在生成回复…"}</span>`;
+      streamState.lastMetaHtml = `<span class="route-tag chat">💬 对话模式</span>${webBadge}${thinkBadge}<span class="muted-text">${escapeHtml(ev.reason)}</span>`;
+      if (!reqCtx.streamedText && !reqCtx.reasoningText) {
+        streamState.lastBubbleHtml = `<span class="muted-text">${ev.deep_thinking ? "正在启动深度思考…" : (ev.web_search ? "正在联网检索并生成回复…" : "正在生成回复…")}</span>`;
       }
     } else {
-      streamState.lastMetaHtml = `<span class="route-tag research">🔬 检索资料</span>${webBadge}<span class="muted-text">${escapeHtml(ev.reason)}</span>`;
-      if (!reqCtx.streamedText) {
+      streamState.lastMetaHtml = `<span class="route-tag research">🔬 检索资料</span>${webBadge}${thinkBadge}<span class="muted-text">${escapeHtml(ev.reason)}</span>`;
+      if (!reqCtx.streamedText && !reqCtx.reasoningText) {
         streamState.lastBubbleHtml = `<span class="muted-text">${ev.web_search ? "正在启动状态机联合检索知识库与实时互联网…" : "正在启动四节点状态机检索知识库…"}</span>`;
       }
     }
     if (viewing && ui) {
       elGraphStatusText.textContent = ev.reason;
       ui.meta.innerHTML = streamState.lastMetaHtml;
-      if (!reqCtx.streamedText) ui.bubble.innerHTML = streamState.lastBubbleHtml;
+      if (!reqCtx.streamedText && !reqCtx.reasoningText) ui.bubble.innerHTML = streamState.lastBubbleHtml;
+    }
+  } else if (ev.type === "reasoning_delta") {
+    if (ev.delta) {
+      if (!reqCtx.reasoningStartedAt) reqCtx.reasoningStartedAt = performance.now();
+      reqCtx.reasoningText += ev.delta;
+      reqCtx.reasoningMs = Math.max(100, Math.round(performance.now() - reqCtx.reasoningStartedAt));
+      if (viewing) scheduleStreamRender(streamState);
     }
   } else if (ev.type === "token_delta") {
     if (ev.delta) {
+      if (reqCtx.reasoningStartedAt && !reqCtx.streamedText) {
+        reqCtx.reasoningMs = Math.max(100, Math.round(performance.now() - reqCtx.reasoningStartedAt));
+      }
       reqCtx.streamedText += ev.delta;
       if (viewing) scheduleStreamRender(streamState);
     }
   } else if (ev.type === "chat_reply") {
     const finalMd = ev.reply_markdown || reqCtx.streamedText;
+    const finalReason = ev.reasoning_content || reqCtx.reasoningText;
+    const finalReasonMs = ev.reasoning_ms || reqCtx.reasoningMs;
     const toolsHtml = (ev.used_tools || [])
       .map((t) => `<span class="tool-call-badge">🛠 已调用工具: ${escapeHtml(t.name)}</span>`)
       .join("");
     const webBadge = ev.web_search ? `<span class="route-tag web">🌐 联网开启</span>` : "";
+    const thinkBadge = finalReason ? `<span class="route-tag think">💭 含思考过程</span>` : "";
     const routeLabel = ev.route === "vision" ? "👁 多模态视觉理解" : "💬 对话模式";
-    streamState.lastMetaHtml = `<span class="route-tag chat">${routeLabel}</span>${webBadge}${toolsHtml}`;
+    streamState.lastMetaHtml = `<span class="route-tag chat">${routeLabel}</span>${webBadge}${thinkBadge}${toolsHtml}`;
     if (viewing && ui) {
       ui.meta.innerHTML = streamState.lastMetaHtml;
-      ui.bubble.innerHTML = renderMarkdown(finalMd);
+      ui.bubble.innerHTML = renderReplyWithThinking(finalMd, finalReason, {
+        reasoningMs: finalReasonMs,
+        openThink: false,
+      });
     }
-    finalizeAssistantReply(streamState, finalMd);
+    finalizeAssistantReply(streamState, finalMd, finalReason, finalReasonMs);
   } else if (ev.type === "node_start") {
     if (!reqCtx.streamedText) {
       streamState.lastBubbleHtml = `<span class="muted-text">状态机运行中 -> 当前节点: <strong>${escapeHtml(ev.node.toUpperCase())}</strong> ...</span>`;
@@ -1440,23 +1964,30 @@ function handleStreamEvent(ev, streamState) {
     }
   } else if (ev.type === "final_report") {
     const finalMd = ev.report_markdown || reqCtx.streamedText;
+    const finalReason = ev.reasoning_content || reqCtx.reasoningText;
+    const finalReasonMs = ev.reasoning_ms || reqCtx.reasoningMs;
     const vCount = (ev.verified_citations || []).length;
     const hCount = (ev.hallucinated_citations || []).length;
     const styleNames = { concise: "精简模式", audit: "审计模式", full: "全量模式" };
     const webBadge = ev.web_search ? `<span class="route-tag web">🌐 含实时联网</span>` : "";
+    const thinkBadge = finalReason ? `<span class="route-tag think">💭 含思考过程</span>` : "";
     streamState.lastMetaHtml = `
       <span class="route-tag research">🔬 深度研究 · ${styleNames[currentReportStyle] || "精简模式"}</span>
       ${webBadge}
+      ${thinkBadge}
       <span class="v-badge v-ok">已核验真实引用 ${vCount} 处</span>
       <span class="v-badge ${hCount > 0 ? "v-warn" : "v-ok"}">拦截幻觉引用 ${hCount} 处</span>
     `;
     if (viewing && ui) {
       elGraphStatusText.textContent = "研究完成 · 引用已校验";
       ui.meta.innerHTML = streamState.lastMetaHtml;
-      ui.bubble.innerHTML = renderMarkdown(finalMd);
+      ui.bubble.innerHTML = renderReplyWithThinking(finalMd, finalReason, {
+        reasoningMs: finalReasonMs,
+        openThink: false,
+      });
       renderEvidences(ev.text_evidences || [], ev.image_evidences || []);
     }
-    finalizeAssistantReply(streamState, finalMd);
+    finalizeAssistantReply(streamState, finalMd, finalReason, finalReasonMs);
   } else if (ev.type === "error") {
     reqCtx.finalized = true;
     if (viewing && ui) {
@@ -1572,8 +2103,31 @@ async function regenerateAssistantReply(row) {
   }
 }
 
-// Agent 回复下方操作栏事件委托（复制 / 追问 / 重新生成 / 删除）
+// Agent 回复下方操作栏 & 代码块一键复制 & 深度思考手动展开记忆
 elChatStream.addEventListener("click", async (e) => {
+  const thinkSummary = e.target.closest("summary.think-summary");
+  if (thinkSummary) {
+    const det = thinkSummary.closest("details.think-panel");
+    if (det) det.dataset.userToggled = "1";
+    return;
+  }
+
+  const copyCodeBtn = e.target.closest("[data-copy-code]");
+  if (copyCodeBtn) {
+    const wrap = copyCodeBtn.closest(".code-block-wrap");
+    const codeEl = wrap ? wrap.querySelector("pre.code-block code") : null;
+    const ok = await copyTextToClipboard(codeEl ? codeEl.textContent : "");
+    if (ok) {
+      copyCodeBtn.classList.add("is-copied");
+      copyCodeBtn.textContent = "✓ 已复制";
+      setTimeout(() => {
+        copyCodeBtn.classList.remove("is-copied");
+        copyCodeBtn.textContent = "复制代码";
+      }, 1800);
+    }
+    return;
+  }
+
   const btn = e.target.closest("[data-msg-action]");
   if (!btn) return;
   const row = btn.closest(".msg-row.assistant");
@@ -1671,10 +2225,29 @@ function syncWebSearchButton() {
 }
 syncWebSearchButton();
 
+function syncDeepThinkButton() {
+  if (!elBtnDeepThink) return;
+  elBtnDeepThink.classList.toggle("active", deepThinkingEnabled);
+  elBtnDeepThink.setAttribute("aria-pressed", deepThinkingEnabled ? "true" : "false");
+}
+syncDeepThinkButton();
+
+if (elBtnDeepThink) {
+  elBtnDeepThink.addEventListener("click", () => {
+    deepThinkingEnabled = !deepThinkingEnabled;
+    if (!isGuestRole()) {
+      localStorage.setItem("lumina-deep-think", deepThinkingEnabled ? "1" : "0");
+    }
+    syncDeepThinkButton();
+  });
+}
+
 if (elBtnWebSearch) {
   elBtnWebSearch.addEventListener("click", () => {
     webSearchEnabled = !webSearchEnabled;
-    localStorage.setItem("lumina-web-search", webSearchEnabled ? "1" : "0");
+    if (!isGuestRole()) {
+      localStorage.setItem("lumina-web-search", webSearchEnabled ? "1" : "0");
+    }
     syncWebSearchButton();
   });
 }
@@ -2553,11 +3126,56 @@ document.getElementById("btnClearKey").addEventListener("click", () => {
 });
 
 
-// 访问令牌登录
+// 管理员 / 访客 双身份验证与访客密码管理
+function syncAuthRoleUI() {
+  const msg = document.getElementById("authGateMsg");
+  const input = document.getElementById("authTokenInput");
+  const btn = document.getElementById("btnAuthLogin");
+  document.querySelectorAll("#authRoleTabs .auth-role-tab").forEach((tab) => {
+    const active = tab.getAttribute("data-auth-role") === authGateSelectedRole;
+    tab.classList.toggle("active", active);
+    tab.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  if (authGateSelectedRole === "guest") {
+    if (msg) {
+      msg.textContent = authConfigState.guest_configured
+        ? "请输入访客密码进入隔离体验空间（每次进入或刷新均为全新页面，不保留记录）。"
+        : "管理员尚未设置访客密码，请先用管理员登录后在左侧「访客密码」中开启。";
+    }
+    if (input) input.placeholder = "请输入访客密码";
+    if (btn) {
+      btn.textContent = "以访客身份进入";
+      btn.disabled = !authConfigState.guest_configured;
+    }
+  } else {
+    if (msg) msg.textContent = "请输入管理员密码进入个人云端空间（知识库与会话均持久化于云端）。";
+    if (input) input.placeholder = "请输入管理员密码";
+    if (btn) {
+      btn.textContent = "以管理员身份进入";
+      btn.disabled = false;
+    }
+  }
+}
+
+async function loadAuthConfigAndShowGate(customMessage = "") {
+  try {
+    const res = await fetch("/api/auth/config", { credentials: "same-origin" });
+    if (res.ok) {
+      const cfg = await res.json();
+      authConfigState = {
+        admin_configured: Boolean(cfg.admin_configured),
+        guest_configured: Boolean(cfg.guest_configured),
+      };
+    }
+  } catch (_) {}
+  showAuthGate(customMessage);
+}
+
 function showAuthGate(message) {
   const gate = document.getElementById("authGate");
   if (!gate) return;
   gate.classList.remove("hidden");
+  syncAuthRoleUI();
   const msg = document.getElementById("authGateMsg");
   if (msg && message) msg.textContent = message;
   const input = document.getElementById("authTokenInput");
@@ -2569,13 +3187,37 @@ function hideAuthGate() {
   if (gate) gate.classList.add("hidden");
 }
 
+document.querySelectorAll("#authRoleTabs .auth-role-tab").forEach((tab) => {
+  tab.addEventListener("click", () => {
+    authGateSelectedRole = tab.getAttribute("data-auth-role") === "guest" ? "guest" : "admin";
+    const input = document.getElementById("authTokenInput");
+    if (input) input.value = "";
+    syncAuthRoleUI();
+    if (input) input.focus();
+  });
+});
+
+function wirePasswordEyeToggle(btnId, inputId) {
+  const btn = document.getElementById(btnId);
+  const input = document.getElementById(inputId);
+  if (!btn || !input) return;
+  btn.addEventListener("click", () => {
+    const nextType = input.type === "password" ? "text" : "password";
+    input.type = nextType;
+    btn.textContent = nextType === "text" ? "隐藏" : "显示";
+    input.focus();
+  });
+}
+wirePasswordEyeToggle("btnToggleAuthPwd", "authTokenInput");
+wirePasswordEyeToggle("btnToggleGuestPwd", "guestTokenInput");
+
 async function submitAuthToken() {
   const input = document.getElementById("authTokenInput");
   const msg = document.getElementById("authGateMsg");
   const btn = document.getElementById("btnAuthLogin");
   const token = (input ? input.value : "").trim();
   if (!token) {
-    if (msg) msg.textContent = "请输入访问令牌";
+    if (msg) msg.textContent = authGateSelectedRole === "guest" ? "请输入访客密码" : "请输入管理员密码";
     return;
   }
   if (btn) {
@@ -2586,11 +3228,11 @@ async function submitAuthToken() {
     const res = await fetch("/api/auth/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ token }),
+      body: JSON.stringify({ role: authGateSelectedRole, token }),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      if (msg) msg.textContent = data.detail || "访问令牌错误";
+      if (msg) msg.textContent = data.detail || "密码错误，请重试";
       return;
     }
     location.reload();
@@ -2599,9 +3241,58 @@ async function submitAuthToken() {
   } finally {
     if (btn) {
       btn.disabled = false;
-      btn.textContent = "进入";
+      btn.textContent = authGateSelectedRole === "guest" ? "以访客身份进入" : "以管理员身份进入";
     }
   }
+}
+
+const elBtnOpenGuestConfig = document.getElementById("btnOpenGuestConfig");
+if (elBtnOpenGuestConfig) {
+  elBtnOpenGuestConfig.addEventListener("click", () => {
+    if (!isGuestRole()) {
+      document.getElementById("guestModal").classList.remove("hidden");
+    }
+  });
+}
+
+async function submitGuestTokenUpdate(value) {
+  try {
+    const res = await apiFetch("/api/config/guest-token", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ guest_token: value }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      alert(data.detail || "保存访客密码失败");
+      return;
+    }
+    document.getElementById("guestModal").classList.add("hidden");
+    const inp = document.getElementById("guestTokenInput");
+    if (inp) inp.value = "";
+    await refreshStatus();
+    alert(data.guest_configured ? "✓ 访客密码已保存生效！访客现在可在登录页选择「访客」进入隔离临时空间。" : "✓ 已关闭访客通道，所有已在线访客会话已立即失效。");
+  } catch (err) {
+    alert(err.message);
+  }
+}
+
+const elBtnSaveGuestToken = document.getElementById("btnSaveGuestToken");
+if (elBtnSaveGuestToken) {
+  elBtnSaveGuestToken.addEventListener("click", () => {
+    const val = (document.getElementById("guestTokenInput")?.value || "").trim();
+    if (!val) {
+      alert("请输入至少 4 位的访客密码");
+      return;
+    }
+    submitGuestTokenUpdate(val);
+  });
+}
+const elBtnDisableGuest = document.getElementById("btnDisableGuest");
+if (elBtnDisableGuest) {
+  elBtnDisableGuest.addEventListener("click", () => {
+    submitGuestTokenUpdate("clear");
+  });
 }
 
 const authLoginBtn = document.getElementById("btnAuthLogin");
@@ -2624,15 +3315,5 @@ if (lockBtn) {
   });
 }
 
-// 恢复上次会话
-(function restoreActiveSession() {
-  const activeId = localStorage.getItem(ACTIVE_SESSION_KEY);
-  if (activeId && readSessions().some((s) => s.id === activeId)) {
-    loadSession(activeId);
-  } else {
-    localStorage.removeItem(ACTIVE_SESSION_KEY);
-    renderSessionList();
-  }
-})();
-
+renderSessionList();
 refreshStatus();

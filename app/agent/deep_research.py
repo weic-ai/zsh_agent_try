@@ -36,6 +36,7 @@ class ResearchState:
     report_style: str = "concise"  # "concise"(精简) | "audit"(审计) | "full"(全量)
     folder: str | None = None
     enable_web_search: bool = False
+    enable_thinking: bool = False
     max_iterations: int = 2
     sub_queries: list[str] = field(default_factory=list)
     pending_queries: list[str] = field(default_factory=list)
@@ -47,9 +48,11 @@ class ResearchState:
     critic_passed: bool = False
     critic_notes: list[str] = field(default_factory=list)
     report_markdown: str = ""
+    reasoning_content: str = ""
     verified_citations: list[str] = field(default_factory=list)
     hallucinated_citations: list[str] = field(default_factory=list)
     on_token: Callable[[str], Any] | None = field(default=None, repr=False)
+    on_reasoning: Callable[[str], Any] | None = field(default=None, repr=False)
 
 
 class DeepResearchAgent:
@@ -365,12 +368,30 @@ class DeepResearchAgent:
                     ),
                 },
             ]
-            if state.on_token is not None:
-                resp = await self.llm.chat_stream(prompt, on_token=state.on_token, tracer=tracer)
+            if state.on_token is not None or state.on_reasoning is not None:
+                resp = await self.llm.chat_stream(
+                    prompt,
+                    on_token=state.on_token,
+                    on_reasoning=state.on_reasoning,
+                    enable_thinking=state.enable_thinking,
+                    tracer=tracer,
+                )
             else:
                 resp = await self.llm.chat(prompt, tracer=tracer)
+            state.reasoning_content = (resp.reasoning_content or "").strip()
             report = resp.content.strip()
         else:
+            if state.enable_thinking:
+                mock_thought = (
+                    f"1. 已汇总 {len(ranked_texts)} 条文本/联网证据与 {len(ranked_imgs)} 项图像资产；\n"
+                    f"2. 核对子问题（{'；'.join(state.sub_queries)}）的证据编号绑定关系；\n"
+                    f"3. 按「{state.report_style}」呈现规范合成带真实角标的结构化报告。"
+                )
+                state.reasoning_content = mock_thought
+                if state.on_reasoning is not None:
+                    for idx in range(0, len(mock_thought), 8):
+                        await asyncio.sleep(0.01)
+                        await _emit_token(state.on_reasoning, mock_thought[idx : idx + 8])
             report = self._synthesize_grounded_report(state, ranked_texts, ranked_imgs)
             if state.on_token is not None and report:
                 for idx in range(0, len(report), 10):
@@ -470,6 +491,7 @@ class DeepResearchAgent:
         report_style: str = "concise",
         folder: str | None = None,
         enable_web_search: bool = False,
+        enable_thinking: bool = False,
         tracer: TraceCollector | None = None,
     ) -> ResearchState:
         state = ResearchState(
@@ -478,6 +500,7 @@ class DeepResearchAgent:
             report_style=report_style,
             folder=folder or None,
             enable_web_search=enable_web_search,
+            enable_thinking=enable_thinking,
             max_iterations=self.max_iterations,
         )
         return await self.graph.run(state, tracer=tracer)
@@ -489,7 +512,9 @@ class DeepResearchAgent:
         report_style: str = "concise",
         folder: str | None = None,
         enable_web_search: bool = False,
+        enable_thinking: bool = False,
         on_token: Callable[[str], Any] | None = None,
+        on_reasoning: Callable[[str], Any] | None = None,
         tracer: TraceCollector | None = None,
     ) -> AsyncIterator[tuple[GraphStepEvent, ResearchState]]:
         state = ResearchState(
@@ -498,8 +523,10 @@ class DeepResearchAgent:
             report_style=report_style,
             folder=folder or None,
             enable_web_search=enable_web_search,
+            enable_thinking=enable_thinking,
             max_iterations=self.max_iterations,
             on_token=on_token,
+            on_reasoning=on_reasoning,
         )
         async for ev in self.graph.run_stream(state, tracer=tracer):
             yield ev, state

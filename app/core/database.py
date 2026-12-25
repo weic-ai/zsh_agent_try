@@ -67,6 +67,8 @@ class SessionStore:
                         role TEXT NOT NULL,
                         content TEXT NOT NULL,
                         quote_excerpt TEXT NOT NULL DEFAULT '',
+                        reasoning TEXT NOT NULL DEFAULT '',
+                        reasoning_ms INTEGER NOT NULL DEFAULT 0,
                         FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
                     );
 
@@ -77,11 +79,16 @@ class SessionStore:
                         ON messages(session_id, seq ASC);
                     """
                 )
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+                if "reasoning" not in cols:
+                    conn.execute("ALTER TABLE messages ADD COLUMN reasoning TEXT NOT NULL DEFAULT ''")
+                if "reasoning_ms" not in cols:
+                    conn.execute("ALTER TABLE messages ADD COLUMN reasoning_ms INTEGER NOT NULL DEFAULT 0")
             self._initialized = True
 
     @staticmethod
-    def _normalize_messages(raw_messages: list[dict[str, Any]]) -> list[dict[str, str]]:
-        cleaned: list[dict[str, str]] = []
+    def _normalize_messages(raw_messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        cleaned: list[dict[str, Any]] = []
         for idx, m in enumerate(raw_messages or []):
             if not isinstance(m, dict):
                 continue
@@ -91,12 +98,19 @@ class SessionStore:
                 continue
             mid = str(m.get("id") or f"m-{_now_ms()}-{idx}-{uuid.uuid4().hex[:5]}")
             quote = str(m.get("quoteExcerpt") or m.get("quote_excerpt") or "")[:200]
+            reasoning = str(m.get("reasoning") or "")[:40000] if role == "assistant" else ""
+            try:
+                reasoning_ms = max(0, int(m.get("reasoningMs") or m.get("reasoning_ms") or 0)) if role == "assistant" else 0
+            except (TypeError, ValueError):
+                reasoning_ms = 0
             cleaned.append(
                 {
                     "id": mid,
                     "role": role,
                     "content": content,
                     "quoteExcerpt": quote,
+                    "reasoning": reasoning,
+                    "reasoningMs": reasoning_ms,
                 }
             )
         return cleaned
@@ -140,7 +154,7 @@ class SessionStore:
                 placeholders = ",".join("?" for _ in session_ids)
                 msg_rows = conn.execute(
                     f"""
-                    SELECT id, session_id, role, content, quote_excerpt
+                    SELECT id, session_id, role, content, quote_excerpt, reasoning, reasoning_ms
                     FROM messages
                     WHERE session_id IN ({placeholders})
                     ORDER BY session_id, seq ASC
@@ -156,6 +170,10 @@ class SessionStore:
                     }
                     if mr["quote_excerpt"]:
                         item["quoteExcerpt"] = mr["quote_excerpt"]
+                    if mr["reasoning"]:
+                        item["reasoning"] = mr["reasoning"]
+                        if mr["reasoning_ms"]:
+                            item["reasoningMs"] = int(mr["reasoning_ms"])
                     msgs_by_sid[sid_val].append(item)
 
             for r in rows:
@@ -183,7 +201,7 @@ class SessionStore:
                 return None
             msg_rows = conn.execute(
                 """
-                SELECT id, role, content, quote_excerpt
+                SELECT id, role, content, quote_excerpt, reasoning, reasoning_ms
                 FROM messages
                 WHERE session_id = ?
                 ORDER BY seq ASC
@@ -199,6 +217,10 @@ class SessionStore:
                 }
                 if mr["quote_excerpt"]:
                     item["quoteExcerpt"] = mr["quote_excerpt"]
+                if mr["reasoning"]:
+                    item["reasoning"] = mr["reasoning"]
+                    if mr["reasoning_ms"]:
+                        item["reasoningMs"] = int(mr["reasoning_ms"])
                 msgs.append(item)
             return {
                 "id": row["id"],
@@ -249,7 +271,7 @@ class SessionStore:
             conn.execute("DELETE FROM messages WHERE session_id = ?", (sid,))
 
             used_ids: set[str] = set()
-            rows_to_insert: list[tuple[str, str, int, str, str, str]] = []
+            rows_to_insert: list[tuple[str, str, int, str, str, str, str, int]] = []
             for seq, m in enumerate(norm_msgs):
                 mid = m["id"]
                 # 防止不同会话或重试时消息主键冲突
@@ -258,13 +280,22 @@ class SessionStore:
                     scoped_mid = f"{sid}:{mid}-{uuid.uuid4().hex[:4]}"
                 used_ids.add(scoped_mid)
                 rows_to_insert.append(
-                    (scoped_mid, sid, seq, m["role"], m["content"], m["quoteExcerpt"])
+                    (
+                        scoped_mid,
+                        sid,
+                        seq,
+                        m["role"],
+                        m["content"],
+                        m["quoteExcerpt"],
+                        m["reasoning"],
+                        int(m["reasoningMs"]),
+                    )
                 )
 
             conn.executemany(
                 """
-                INSERT INTO messages (id, session_id, seq, role, content, quote_excerpt)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO messages (id, session_id, seq, role, content, quote_excerpt, reasoning, reasoning_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 rows_to_insert,
             )
@@ -286,6 +317,10 @@ class SessionStore:
             item: dict[str, Any] = {"id": m["id"], "role": m["role"], "content": m["content"]}
             if m["quoteExcerpt"]:
                 item["quoteExcerpt"] = m["quoteExcerpt"]
+            if m["reasoning"]:
+                item["reasoning"] = m["reasoning"]
+                if m["reasoningMs"]:
+                    item["reasoningMs"] = int(m["reasoningMs"])
             out_msgs.append(item)
 
         return {
@@ -457,4 +492,64 @@ class EmbeddingCacheStore:
                         """,
                         rows,
                     )
+
+
+class AppSettingsStore:
+    """持久化系统级安全配置（例如管理员在网页端设置/更新的访客独立密码）."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self._lock = threading.RLock()
+        self._initialized = False
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    def ensure_schema(self) -> None:
+        if self._initialized and self.db_path.is_file():
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                """
+            )
+            self._initialized = True
+
+    def get(self, key: str, default: str | None = None) -> str | None:
+        self.ensure_schema()
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT value FROM app_settings WHERE key = ?", (key,)).fetchone()
+            return str(row[0]) if row is not None else default
+
+    def set(self, key: str, value: str) -> None:
+        self.ensure_schema()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO app_settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (key, value, _now_ms()),
+            )
+
+    def delete(self, key: str) -> None:
+        self.ensure_schema()
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM app_settings WHERE key = ?", (key,))
 

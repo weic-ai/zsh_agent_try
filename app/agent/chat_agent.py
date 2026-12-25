@@ -273,10 +273,12 @@ class GeneralChatAgent:
         history: list[dict[str, str]] | None = None,
         report_style: str = "concise",
         enable_web_search: bool = False,
+        enable_thinking: bool = False,
         on_token: Callable[[str], Any] | None = None,
+        on_reasoning: Callable[[str], Any] | None = None,
         tracer: TraceCollector | None = None,
     ) -> dict[str, Any]:
-        """执行一轮带历史记忆、联网搜索/网页抓取工具与增量 Token 流式回调的日常对话."""
+        """执行一轮带历史记忆、联网搜索/网页抓取工具、深度思考推理链与增量 Token 流式回调的日常对话."""
         trimmed_history = [
             {"role": m["role"], "content": m["content"]}
             for m in (history or [])[-self.max_history_messages :]
@@ -286,6 +288,18 @@ class GeneralChatAgent:
         used_tools: list[dict[str, Any]] = []
 
         if self.llm.config.provider == "mock":
+            mock_reasoning = ""
+            if enable_thinking:
+                mock_reasoning = (
+                    f"正在拆解用户意图：「{user_message[:48]}」\n"
+                    f"- 历史上下文轮数：{len(trimmed_history)} 条消息，联网状态：{'开启' if enable_web_search else '关闭'}；\n"
+                    "- 检查是否需要调用日期、AST 安全数学计算、联网检索或网页正文抓取工具；\n"
+                    "- 确认输出结构与公式/代码块排版规范，开始生成最终答复。"
+                )
+                if on_reasoning is not None:
+                    for idx in range(0, len(mock_reasoning), 8):
+                        await asyncio.sleep(0.01)
+                        await _emit_token(on_reasoning, mock_reasoning[idx : idx + 8])
             reply = await self._offline_smart_reply(
                 user_message, trimmed_history, used_tools, enable_web_search=enable_web_search
             )
@@ -293,7 +307,7 @@ class GeneralChatAgent:
                 for idx in range(0, len(reply), 6):
                     await asyncio.sleep(0.012)
                     await _emit_token(on_token, reply[idx : idx + 6])
-            return {"reply": reply, "used_tools": used_tools}
+            return {"reply": reply, "reasoning": mock_reasoning, "used_tools": used_tools}
 
         style_hint = {
             "concise": "当前呈现偏好：精简模式（若涉及检索结果展示，只陈列命中项，不列无关排除清单）。",
@@ -324,18 +338,25 @@ class GeneralChatAgent:
         )
 
         final_reply = ""
+        reasoning_steps: list[str] = []
         for step in range(1, 5):
             active_tools = schemas if step < 4 else None
-            if on_token is not None:
+            if step > 1 and reasoning_steps and on_reasoning is not None:
+                await _emit_token(on_reasoning, "\n\n")
+            if on_token is not None or on_reasoning is not None:
                 resp = await self.llm.chat_stream(
                     messages,
                     tools=active_tools,
                     on_token=on_token,
+                    on_reasoning=on_reasoning,
                     enable_search=use_native_bailian_search,
+                    enable_thinking=enable_thinking,
                     tracer=tracer,
                 )
             else:
                 resp = await self.llm.chat(messages, tools=active_tools, tracer=tracer)
+            if resp.reasoning_content and resp.reasoning_content.strip():
+                reasoning_steps.append(resp.reasoning_content.strip())
             messages.append(resp.to_assistant_message())
 
             if not resp.tool_calls:
@@ -349,7 +370,11 @@ class GeneralChatAgent:
                 used_tools.append({"name": tc.name, "arguments": tc.arguments, "output": obs})
                 messages.append({"role": "tool", "tool_call_id": tc.id, "content": obs})
 
-        return {"reply": final_reply, "used_tools": used_tools}
+        return {
+            "reply": final_reply,
+            "reasoning": "\n\n".join(reasoning_steps),
+            "used_tools": used_tools,
+        }
 
     async def _offline_smart_reply(
         self,

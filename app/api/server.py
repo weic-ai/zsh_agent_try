@@ -26,7 +26,7 @@ from app.agent.chat_agent import GeneralChatAgent, IntentRouter
 from app.agent.deep_research import DeepResearchAgent
 from app.api.assets import SVG_ASSETS
 from app.core.config import LLMConfig
-from app.core.database import EmbeddingCacheStore, SessionStore
+from app.core.database import AppSettingsStore, EmbeddingCacheStore, SessionStore
 from app.core.llm_client import AsyncLLMClient
 from app.core.trace import TraceCollector
 from app.rag.chunker import DocumentChunk, SemanticChunker
@@ -73,6 +73,7 @@ class AgentStreamRequest(BaseModel):
     report_style: str = Field(default="concise", pattern="^(concise|audit|full)$")
     folder: str = Field(default="", max_length=60, description="可选：仅在指定文件夹内检索")
     web_search: bool = Field(default=False, description="是否开启互联网实时搜索增强")
+    deep_thinking: bool = Field(default=False, description="是否开启深度思考推理链")
     max_iterations: int = Field(default=2, ge=1, le=4)
     history: list[ChatTurnItem] = Field(default_factory=list)
     attachments: list[str] = Field(default_factory=list, max_length=6, description="已上传附件的 file_id 列表")
@@ -83,6 +84,8 @@ class SessionMessageItem(BaseModel):
     role: str = Field(..., pattern="^(user|assistant)$")
     content: str = Field(..., max_length=60000)
     quoteExcerpt: str = Field(default="", max_length=300)
+    reasoning: str = Field(default="", max_length=40000)
+    reasoningMs: int = Field(default=0, ge=0)
 
 
 class SessionSaveRequest(BaseModel):
@@ -134,6 +137,10 @@ class FolderDeleteRequest(BaseModel):
 
 class ApiKeyUpdateRequest(BaseModel):
     api_key: str = Field(default="", max_length=256)
+
+
+class GuestTokenUpdateRequest(BaseModel):
+    guest_token: str = Field(default="", max_length=256)
 
 
 class LuminaRuntime:
@@ -278,6 +285,7 @@ class LuminaRuntime:
 LLMConfig._load_local_dotenv()
 _SESSION_STORE_CACHE: dict[Path, SessionStore] = {}
 _EMBED_CACHE_POOL: dict[Path, EmbeddingCacheStore] = {}
+_SETTINGS_STORE_CACHE: dict[Path, AppSettingsStore] = {}
 
 
 def _embedding_cache() -> EmbeddingCacheStore:
@@ -289,7 +297,71 @@ def _embedding_cache() -> EmbeddingCacheStore:
     return cache
 
 
+def _settings_store() -> AppSettingsStore:
+    db_path = Path(SESSION_DB_PATH)
+    store = _SETTINGS_STORE_CACHE.get(db_path)
+    if store is None:
+        store = AppSettingsStore(db_path=db_path)
+        _SETTINGS_STORE_CACHE[db_path] = store
+    return store
+
+
 runtime = LuminaRuntime()
+
+
+class _GuestEphemeralSandbox:
+    """访客单次页面生命周期的内存隔离沙箱（刷新即销毁，绝不触碰管理员磁盘知识库或数据库）."""
+
+    def __init__(self, llm_client: AsyncLLMClient) -> None:
+        self.touched_at = time.monotonic()
+        self.uploads: dict[str, dict[str, Any]] = {}
+        self.chunks: list[DocumentChunk] = []
+        self.retriever = HybridMultimodalRetriever(llm_client=llm_client, rrf_k=60)
+        self.agent = DeepResearchAgent(llm_client=llm_client, retriever=self.retriever)
+        self.chat_agent = GeneralChatAgent(llm_client=llm_client, retriever=self.retriever)
+
+    async def rebuild(self, llm_client: AsyncLLMClient) -> None:
+        self.touched_at = time.monotonic()
+        self.retriever = HybridMultimodalRetriever(llm_client=llm_client, rrf_k=60)
+        await self.retriever.index_chunks(list(self.chunks))
+        self.agent = DeepResearchAgent(llm_client=llm_client, retriever=self.retriever)
+        self.chat_agent = GeneralChatAgent(llm_client=llm_client, retriever=self.retriever)
+
+
+_GUEST_SANDBOXES: dict[str, _GuestEphemeralSandbox] = {}
+_GUEST_MAX_SANDBOXES = 12
+_GUEST_TTL_SECONDS = 1500.0
+_GUEST_MAX_FILES_PER_VISIT = 5
+_GUEST_MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+
+
+def _get_guest_sandbox(request: Request, create: bool = False) -> _GuestEphemeralSandbox:
+    now = time.monotonic()
+    for gid, sb in list(_GUEST_SANDBOXES.items()):
+        if now - sb.touched_at > _GUEST_TTL_SECONDS:
+            _GUEST_SANDBOXES.pop(gid, None)
+
+    gid = (request.headers.get("x-guest-ephemeral-id") or "").strip()[:64]
+    if not gid or not create:
+        existing = _GUEST_SANDBOXES.get(gid) if gid else None
+        if existing is not None:
+            existing.touched_at = now
+            return existing
+        if not create:
+            return _GuestEphemeralSandbox(runtime.llm_client)
+
+    if not gid:
+        gid = f"ephemeral-{uuid.uuid4().hex[:12]}"
+    sb = _GUEST_SANDBOXES.get(gid)
+    if sb is None:
+        if len(_GUEST_SANDBOXES) >= _GUEST_MAX_SANDBOXES:
+            oldest_key = min(_GUEST_SANDBOXES, key=lambda k: _GUEST_SANDBOXES[k].touched_at)
+            _GUEST_SANDBOXES.pop(oldest_key, None)
+        sb = _GuestEphemeralSandbox(runtime.llm_client)
+        _GUEST_SANDBOXES[gid] = sb
+    else:
+        sb.touched_at = now
+    return sb
 
 
 def _session_store() -> SessionStore:
@@ -305,8 +377,27 @@ def _access_token() -> str:
     return _env("ACCESS_TOKEN").strip()
 
 
+def _guest_token() -> str:
+    stored = _settings_store().get("guest_token")
+    if stored is not None:
+        if stored == "__DISABLED__":
+            return ""
+        return stored.strip()
+    return _env("GUEST_TOKEN").strip()
+
+
 def _session_token(token: str) -> str:
     return hmac.new(token.encode("utf-8"), b"lumina-session-v1", hashlib.sha256).hexdigest()
+
+
+def _admin_cookie_token(token: str) -> str:
+    digest = hmac.new(token.encode("utf-8"), b"lumina-admin-v2", hashlib.sha256).hexdigest()
+    return f"admin.{digest}"
+
+
+def _guest_cookie_token(token: str) -> str:
+    digest = hmac.new(token.encode("utf-8"), b"lumina-guest-v2", hashlib.sha256).hexdigest()
+    return f"guest.{digest}"
 
 
 def _legacy_session_token(token: str) -> str:
@@ -339,21 +430,55 @@ def _is_loopback(request: Request) -> bool:
     return host in {"127.0.0.1", "::1", "localhost"}
 
 
-def _has_valid_credential(request: Request) -> bool:
-    token = _access_token()
-    if not token:
-        return False
+def _resolve_request_role(request: Request) -> str | None:
+    """解析当前请求的真实角色：'admin' | 'guest' | None."""
+    admin_tok = _access_token()
+    guest_tok = _guest_token()
+
     auth = request.headers.get("authorization", "").strip()
-    if auth.lower().startswith("bearer ") and _secure_compare(auth[7:].strip(), token):
-        return True
-    header_token = request.headers.get("x-access-token", "").strip()
-    if header_token and _secure_compare(header_token, token):
-        return True
+    bearer_val = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    header_val = request.headers.get("x-access-token", "").strip()
+    candidate_tok = bearer_val or header_val
+
+    if candidate_tok:
+        if admin_tok and _secure_compare(candidate_tok, admin_tok):
+            return "admin"
+        if guest_tok and _secure_compare(candidate_tok, guest_tok):
+            return "guest"
+
     cookie = request.cookies.get(SESSION_COOKIE, "")
-    if cookie and _secure_compare(cookie, _session_token(token)):
-        return True
+    if cookie:
+        if admin_tok and (
+            _secure_compare(cookie, _admin_cookie_token(admin_tok))
+            or _secure_compare(cookie, _session_token(admin_tok))
+        ):
+            return "admin"
+        if guest_tok and _secure_compare(cookie, _guest_cookie_token(guest_tok)):
+            return "guest"
+
     legacy_cookie = request.cookies.get(LEGACY_SESSION_COOKIE, "")
-    return bool(legacy_cookie) and _secure_compare(legacy_cookie, _legacy_session_token(token))
+    if legacy_cookie and admin_tok and _secure_compare(legacy_cookie, _legacy_session_token(admin_tok)):
+        return "admin"
+
+    if not admin_tok and _is_loopback(request):
+        return "admin"
+    return None
+
+
+def _request_role(request: Request) -> str:
+    role = getattr(request.state, "role", None) or _resolve_request_role(request)
+    if role not in ("admin", "guest"):
+        raise HTTPException(status_code=401, detail="未授权：请先登录")
+    return role
+
+
+def _is_guest(request: Request) -> bool:
+    return _request_role(request) == "guest"
+
+
+def _require_admin(request: Request) -> None:
+    if _request_role(request) != "admin":
+        raise HTTPException(status_code=403, detail="权限不足：访客模式无权访问或修改管理员数据与系统配置")
 
 
 def _allow_key_update() -> bool:
@@ -523,19 +648,30 @@ async def _security_middleware(request: Request, call_next):
         or path in {"/docs", "/redoc", "/openapi.json"}
     )
     if protected:
-        token = _access_token()
-        if token:
-            if not _has_valid_credential(request):
-                denied = JSONResponse({"detail": "未授权：请先登录或提供访问令牌"}, status_code=401)
+        admin_tok = _access_token()
+        role = _resolve_request_role(request)
+        if admin_tok:
+            if role is None:
+                denied = JSONResponse({"detail": "未授权：请选择身份并输入密码登录"}, status_code=401)
                 _apply_security_headers(denied, path, https)
                 return denied
-        elif not _is_loopback(request):
+        elif role is None:
             denied = JSONResponse(
                 {"detail": "服务端未配置 LUMINA_ACCESS_TOKEN，已拒绝远程请求"},
                 status_code=403,
             )
             _apply_security_headers(denied, path, https)
             return denied
+
+        request.state.role = role
+        if (path == "/uploads" or path.startswith("/uploads/") or path in {"/docs", "/redoc", "/openapi.json"}) and role != "admin":
+            denied = JSONResponse(
+                {"detail": "权限不足：访客模式无法访问管理员云端文件或内部文档"},
+                status_code=403,
+            )
+            _apply_security_headers(denied, path, https)
+            return denied
+
         limited = _rate_limit_response(request)
         if limited is not None:
             _apply_security_headers(limited, path, https)
@@ -554,6 +690,7 @@ async def _on_startup() -> None:
 
 
 class AuthLoginRequest(BaseModel):
+    role: str = Field(default="admin", pattern="^(admin|guest)$")
     token: str = Field(..., min_length=1, max_length=512)
 
 
@@ -564,22 +701,50 @@ async def health() -> dict:
 
 @app.get("/api/auth/config")
 async def auth_config() -> dict:
-    token_configured = bool(_access_token())
-    return {"auth_required": token_configured, "token_configured": token_configured}
+    admin_configured = bool(_access_token())
+    guest_configured = bool(_guest_token())
+    return {
+        "auth_required": admin_configured,
+        "token_configured": admin_configured,
+        "admin_configured": admin_configured,
+        "guest_configured": guest_configured,
+    }
 
 
 @app.post("/api/auth/login")
 async def auth_login(req: AuthLoginRequest, request: Request) -> Response:
-    token = _access_token()
-    if not token:
-        raise HTTPException(status_code=400, detail="服务端未配置 LUMINA_ACCESS_TOKEN")
-    if not _secure_compare(req.token.strip(), token):
+    selected_role = req.role
+    submitted = req.token.strip()
+
+    if selected_role == "guest":
+        guest_tok = _guest_token()
+        if not guest_tok:
+            raise HTTPException(status_code=400, detail="管理员尚未开启或设置访客密码")
+        if not _secure_compare(submitted, guest_tok):
+            await asyncio.sleep(0.35)
+            raise HTTPException(status_code=401, detail="访客密码错误")
+        response = JSONResponse({"ok": True, "role": "guest"})
+        # 访客仅使用当前浏览器会话级 Cookie，不设 7 天持久化保留
+        response.set_cookie(
+            SESSION_COOKIE,
+            _guest_cookie_token(guest_tok),
+            httponly=True,
+            samesite="lax",
+            secure=_is_https(request),
+            path="/",
+        )
+        return response
+
+    admin_tok = _access_token()
+    if not admin_tok:
+        raise HTTPException(status_code=400, detail="服务端未配置管理员密码 (LUMINA_ACCESS_TOKEN)")
+    if not _secure_compare(submitted, admin_tok):
         await asyncio.sleep(0.35)
-        raise HTTPException(status_code=401, detail="访问令牌错误")
-    response = JSONResponse({"ok": True})
+        raise HTTPException(status_code=401, detail="管理员密码错误")
+    response = JSONResponse({"ok": True, "role": "admin"})
     response.set_cookie(
         SESSION_COOKIE,
-        _session_token(token),
+        _admin_cookie_token(admin_tok),
         max_age=7 * 24 * 3600,
         httponly=True,
         samesite="lax",
@@ -597,21 +762,53 @@ async def auth_logout() -> Response:
     return response
 
 
+@app.get("/api/config/guest-token")
+async def get_guest_token_status(request: Request) -> dict:
+    _require_admin(request)
+    return {"ok": True, "guest_configured": bool(_guest_token())}
+
+
+@app.post("/api/config/guest-token")
+async def update_guest_token(req: GuestTokenUpdateRequest, request: Request) -> dict:
+    _require_admin(request)
+    cleaned = req.guest_token.strip()
+    if any(ch in cleaned for ch in "\r\n"):
+        raise HTTPException(status_code=400, detail="密码格式包含非法换行符")
+    if not cleaned or cleaned.lower() == "clear":
+        await asyncio.to_thread(_settings_store().set, "guest_token", "__DISABLED__")
+        _GUEST_SANDBOXES.clear()
+        return {"ok": True, "guest_configured": False}
+    if len(cleaned) < 4:
+        raise HTTPException(status_code=400, detail="访客密码至少需要 4 位字符")
+    admin_tok = _access_token()
+    if admin_tok and _secure_compare(cleaned, admin_tok):
+        raise HTTPException(status_code=400, detail="安全限制：访客密码不能与管理员密码相同")
+    await asyncio.to_thread(_settings_store().set, "guest_token", cleaned)
+    _GUEST_SANDBOXES.clear()
+    return {"ok": True, "guest_configured": True}
+
+
 @app.get("/api/sessions")
-async def list_chat_sessions() -> dict:
+async def list_chat_sessions(request: Request) -> dict:
+    if _is_guest(request):
+        return {"ok": True, "sessions": [], "ephemeral": True}
     sessions = await asyncio.to_thread(_session_store().list_sessions, True)
     return {"ok": True, "sessions": sessions}
 
 
 @app.post("/api/sessions/sync")
-async def sync_chat_sessions(req: SessionSyncRequest) -> dict:
+async def sync_chat_sessions(req: SessionSyncRequest, request: Request) -> dict:
+    if _is_guest(request):
+        return {"ok": True, "sessions": [], "ephemeral": True}
     raw_list = [s.model_dump() for s in req.sessions]
     merged = await asyncio.to_thread(_session_store().merge_sessions, raw_list)
     return {"ok": True, "sessions": merged}
 
 
 @app.get("/api/sessions/{session_id}")
-async def get_chat_session(session_id: str) -> dict:
+async def get_chat_session(session_id: str, request: Request) -> dict:
+    if _is_guest(request):
+        raise HTTPException(status_code=403, detail="访客模式不保留云端会话记录")
     item = await asyncio.to_thread(_session_store().get_session, session_id)
     if item is None:
         raise HTTPException(status_code=404, detail="会话不存在或已被删除")
@@ -619,7 +816,9 @@ async def get_chat_session(session_id: str) -> dict:
 
 
 @app.put("/api/sessions/{session_id}")
-async def put_chat_session(session_id: str, req: SessionSaveRequest) -> dict:
+async def put_chat_session(session_id: str, req: SessionSaveRequest, request: Request) -> dict:
+    if _is_guest(request):
+        return {"ok": True, "session": None, "ephemeral": True}
     raw_msgs = [m.model_dump() for m in req.messages]
     saved = await asyncio.to_thread(
         _session_store().save_session,
@@ -632,25 +831,53 @@ async def put_chat_session(session_id: str, req: SessionSaveRequest) -> dict:
 
 
 @app.delete("/api/sessions/{session_id}")
-async def remove_chat_session(session_id: str) -> dict:
+async def remove_chat_session(session_id: str, request: Request) -> dict:
+    if _is_guest(request):
+        return {"ok": True, "deleted": False, "ephemeral": True}
     deleted = await asyncio.to_thread(_session_store().delete_session, session_id)
     return {"ok": True, "deleted": deleted}
 
 
 @app.get("/api/status")
-async def get_status() -> dict:
+async def get_status(request: Request) -> dict:
     await runtime.ensure_ready()
+    role = _request_role(request)
     cfg = runtime.llm_client.config
+
+    if role == "guest":
+        sb = _get_guest_sandbox(request, create=False)
+        g_text = [c for c in sb.chunks if c.modality == "text"]
+        g_img = [c for c in sb.chunks if c.modality == "image"]
+        return {
+            "role": "guest",
+            "provider": cfg.provider,
+            "model": cfg.model,
+            "embedding_model": cfg.embedding_model,
+            "is_live_llm": cfg.provider != "mock",
+            "public_demo_locked": True,
+            "allow_key_update": False,
+            "auth_required": bool(_access_token() or _guest_token()),
+            "guest_configured": bool(_guest_token()),
+            "total_chunks": len(sb.chunks),
+            "text_chunk_count": len(g_text),
+            "image_chunk_count": len(g_img),
+            "folders": [],
+            "knowledge_items_truncated": False,
+            "knowledge_items": [],
+        }
+
     text_chunks = [c for c in runtime.retriever.chunks if c.modality == "text"]
     img_chunks = [c for c in runtime.retriever.chunks if c.modality == "image"]
     return {
+        "role": "admin",
         "provider": cfg.provider,
         "model": cfg.model,
         "embedding_model": cfg.embedding_model,
         "is_live_llm": cfg.provider != "mock",
         "public_demo_locked": _env("PUBLIC_DEMO") == "1",
         "allow_key_update": _allow_key_update(),
-        "auth_required": bool(_access_token()),
+        "auth_required": bool(_access_token() or _guest_token()),
+        "guest_configured": bool(_guest_token()),
         "total_chunks": len(runtime.retriever.chunks),
         "text_chunk_count": len(text_chunks),
         "image_chunk_count": len(img_chunks),
@@ -673,7 +900,8 @@ async def get_status() -> dict:
 
 
 @app.post("/api/documents")
-async def ingest_document(req: DocumentIngestRequest) -> dict:
+async def ingest_document(req: DocumentIngestRequest, request: Request) -> dict:
+    _require_admin(request)
     await runtime.ensure_ready()
     doc_id = f"USR-{uuid.uuid4().hex[:8].upper()}"
     new_chunks = runtime.chunker.chunk_document(
@@ -696,13 +924,14 @@ async def ingest_document(req: DocumentIngestRequest) -> dict:
 
 @app.post("/api/upload")
 async def upload_file(
+    request: Request,
     file: UploadFile = File(...),
     ingest: bool = Form(default=True),
     category: str = Form(default="upload"),
 ) -> dict:
     """统一文件上传接口：
-    - 图片 (png/jpg/webp...)：保存并返回 file_id，可作为对话附件交给视觉模型识别；ingest=true 时同时由视觉模型生成描述写入多模态知识库；
-    - 文档 (pdf/docx/txt/md/代码)：抽取文本 -> SemanticChunker 切分 -> 重建 BM25 + 向量双索引.
+    - 管理员：落盘持久化到云端知识库 (data/uploads/ + data/kb_state.json)；
+    - 访客：仅存入当前单次页面内存沙箱，刷新即自动清空，绝不写入磁盘或污染管理员知识库。
     """
     await runtime.ensure_ready()
     filename = Path(file.filename or "upload.bin").name
@@ -710,11 +939,95 @@ async def upload_file(
     if ext not in SUPPORTED_EXTS:
         raise HTTPException(status_code=400, detail=f"不支持的文件类型 {ext}，支持: {', '.join(sorted(SUPPORTED_EXTS))}")
     data = await _read_upload_limited(file)
+    kind = file_kind(filename)
+
+    if _is_guest(request):
+        if len(data) > _GUEST_MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="访客临时上传单个文件限制为 5MB")
+        sb = _get_guest_sandbox(request, create=True)
+        if len(sb.uploads) >= _GUEST_MAX_FILES_PER_VISIT:
+            raise HTTPException(status_code=429, detail="访客单次会话最多可临时上传 5 个文件，刷新页面即可重置")
+        file_id = f"g{uuid.uuid4().hex[:11]}"
+        result_g: dict[str, Any] = {
+            "ok": True,
+            "file_id": file_id,
+            "filename": filename,
+            "kind": kind,
+            "url": "",
+            "added_chunks": 0,
+            "ephemeral": True,
+        }
+        if kind == "image":
+            data_uri = image_to_data_uri(data, filename)
+            img_id = f"IMG-G{file_id[1:9].upper()}"
+            result_g["url"] = data_uri
+            sb.uploads[file_id] = {
+                "filename": filename,
+                "kind": kind,
+                "path": data_uri,
+                "data_uri": data_uri,
+                "doc_id": img_id,
+                "chunk_id": img_id,
+                "category": "临时会话",
+                "created_at": int(time.time() * 1000),
+            }
+            if ingest:
+                desc_resp = await runtime.llm_client.vision_chat(
+                    "请用中文详细描述这张图片：主体内容、图中所有可读文字(OCR)、图表/架构含义，200字以内。",
+                    [data_uri],
+                )
+                caption = desc_resp.content.strip() or filename
+                sb.chunks.append(
+                    DocumentChunk(
+                        chunk_id=img_id,
+                        doc_id=img_id,
+                        title=f"临时图片：{filename}",
+                        content=f"【临时图像 | {filename}】{caption}",
+                        modality="image",
+                        metadata={"category": "临时会话", "path": data_uri},
+                    )
+                )
+                await sb.rebuild(runtime.llm_client)
+                result_g.update({"added_chunks": 1, "chunk_id": img_id, "caption": caption})
+            return result_g
+
+        try:
+            text = extract_text(data, filename).strip()
+        except Exception as exc:
+            detail = f"文件解析失败: {exc}" if _env("DEBUG") == "1" else "文件解析失败，请检查文件格式后重试"
+            raise HTTPException(status_code=400, detail=detail) from exc
+        if len(text) < 5:
+            raise HTTPException(status_code=400, detail="未能从文件中抽取到有效文字")
+        doc_id = f"USR-G{file_id[1:9].upper()}"
+        sb.uploads[file_id] = {
+            "filename": filename,
+            "kind": kind,
+            "path": "",
+            "doc_id": doc_id,
+            "category": "临时会话",
+            "created_at": int(time.time() * 1000),
+        }
+        new_chunks = runtime.chunker.chunk_document(
+            doc_id=doc_id,
+            title=Path(filename).stem,
+            raw_text=text[:100000],
+            base_metadata={"category": "临时会话", "source_file": filename},
+        )
+        sb.chunks.extend(new_chunks)
+        await sb.rebuild(runtime.llm_client)
+        result_g.update(
+            {
+                "doc_id": doc_id,
+                "added_chunks": len(new_chunks),
+                "chars": len(text),
+                "total_chunks": len(sb.chunks),
+            }
+        )
+        return result_g
 
     file_id = uuid.uuid4().hex[:12]
     saved_name = f"{file_id}{ext}"
     (UPLOAD_DIR / saved_name).write_bytes(data)
-    kind = file_kind(filename)
     public_path = f"/uploads/{saved_name}"
     result: dict = {"ok": True, "file_id": file_id, "filename": filename, "kind": kind, "url": public_path, "added_chunks": 0}
 
@@ -783,6 +1096,7 @@ async def upload_file(
 @app.put("/api/upload/{file_id}")
 async def update_uploaded_file(
     file_id: str,
+    request: Request,
     file: UploadFile = File(...),
     ingest: bool = Form(default=True),
     category: str = Form(default="upload"),
@@ -791,6 +1105,7 @@ async def update_uploaded_file(
 
     新文件校验或解析失败时，旧文件与旧切块保持不变。
     """
+    _require_admin(request)
     await runtime.ensure_ready()
     entry = UPLOAD_REGISTRY.get(file_id)
     if not entry:
@@ -888,8 +1203,34 @@ async def update_uploaded_file(
 
 
 @app.post("/api/upload/{file_id}/ingest")
-async def toggle_image_ingest(file_id: str, enable: bool = True) -> dict:
+async def toggle_image_ingest(file_id: str, request: Request, enable: bool = True) -> dict:
     """将已上传的聊天图片加入或移出知识库索引."""
+    if _is_guest(request):
+        sb = _get_guest_sandbox(request, create=False)
+        entry = sb.uploads.get(file_id)
+        if not entry or entry.get("kind") != "image":
+            raise HTTPException(status_code=404, detail="临时图片附件不存在")
+        img_id = entry.get("chunk_id") or entry.get("doc_id") or file_id
+        sb.chunks = [c for c in sb.chunks if c.doc_id != img_id and c.chunk_id != img_id]
+        if enable:
+            data_uri = entry.get("data_uri", "")
+            desc_resp = await runtime.llm_client.vision_chat(
+                "请用中文详细描述这张图片：主体内容、图中所有可读文字(OCR)、图表/架构含义，200字以内。",
+                [data_uri],
+            )
+            caption = desc_resp.content.strip() or entry.get("filename", img_id)
+            sb.chunks.append(
+                DocumentChunk(
+                    chunk_id=img_id,
+                    doc_id=img_id,
+                    title=f"临时图片：{entry.get('filename', img_id)}",
+                    content=f"【临时图像】{caption}",
+                    modality="image",
+                    metadata={"category": "临时会话", "path": data_uri},
+                )
+            )
+        await sb.rebuild(runtime.llm_client)
+        return {"ok": True, "ingested": enable, "chunk_id": img_id, "total_chunks": len(sb.chunks)}
     await runtime.ensure_ready()
     entry = UPLOAD_REGISTRY.get(file_id)
     if not entry or entry.get("kind") != "image":
@@ -919,8 +1260,24 @@ async def toggle_image_ingest(file_id: str, enable: bool = True) -> dict:
 
 
 @app.delete("/api/upload/{file_id}")
-async def delete_uploaded_file(file_id: str) -> dict:
+async def delete_uploaded_file(file_id: str, request: Request) -> dict:
     """删除已上传文件：移除知识库切块、删除磁盘原文件并重建索引."""
+    if _is_guest(request):
+        sb = _get_guest_sandbox(request, create=False)
+        entry = sb.uploads.pop(file_id, None)
+        if not entry:
+            raise HTTPException(status_code=404, detail="临时文件不存在或已随刷新销毁")
+        doc_id = entry.get("doc_id", "")
+        chunk_id = entry.get("chunk_id", "")
+        before = len(sb.chunks)
+        sb.chunks = [c for c in sb.chunks if c.doc_id != doc_id and c.chunk_id != chunk_id]
+        await sb.rebuild(runtime.llm_client)
+        return {
+            "ok": True,
+            "file_id": file_id,
+            "removed_chunks": before - len(sb.chunks),
+            "total_chunks": len(sb.chunks),
+        }
     await runtime.ensure_ready()
     entry = UPLOAD_REGISTRY.pop(file_id, None)
     if not entry:
@@ -937,8 +1294,29 @@ async def delete_uploaded_file(file_id: str) -> dict:
 
 
 @app.get("/api/uploads")
-async def list_uploads() -> dict:
-    """列出知识库中全部生效文档：文件上传、文本导入与内置示例（与右上角块数完全对齐）."""
+async def list_uploads(request: Request) -> dict:
+    """列出知识库中全部生效文档（访客模式下严格隔离，仅返回空或当前单页临时文件，绝不暴露管理员资料）."""
+    if _is_guest(request):
+        sb = _get_guest_sandbox(request, create=False)
+        g_counts: dict[str, int] = {}
+        for ck in sb.chunks:
+            g_counts[ck.doc_id] = g_counts.get(ck.doc_id, 0) + 1
+        g_items = [
+            {
+                "type": "file",
+                "file_id": fid,
+                "doc_id": e.get("doc_id", ""),
+                "filename": e.get("filename", ""),
+                "kind": e.get("kind", "document"),
+                "url": e.get("path", ""),
+                "category": "临时会话",
+                "chunks": g_counts.get(e.get("doc_id", ""), 0),
+                "created_at": e.get("created_at"),
+                "updated_at": e.get("created_at"),
+            }
+            for fid, e in sb.uploads.items()
+        ]
+        return {"items": g_items, "total": len(g_items), "folders": [], "has_deleted_seeds": False}
     await runtime.ensure_ready()
     chunk_counts: dict[str, int] = {}
     for chunk in runtime.custom_chunks:
@@ -1061,8 +1439,9 @@ def _apply_doc_meta_update(doc_id: str, new_title: str | None, new_folder: str |
 
 
 @app.patch("/api/documents/{doc_id}")
-async def update_document_meta(doc_id: str, req: DocumentMetaUpdateRequest) -> dict:
+async def update_document_meta(doc_id: str, req: DocumentMetaUpdateRequest, request: Request) -> dict:
     """重命名知识库文档/图像，或将其划分到指定文件夹."""
+    _require_admin(request)
     await runtime.ensure_ready()
     if req.title is None and req.folder is None:
         raise HTTPException(status_code=400, detail="请至少提供新名称或目标文件夹")
@@ -1073,8 +1452,9 @@ async def update_document_meta(doc_id: str, req: DocumentMetaUpdateRequest) -> d
 
 
 @app.post("/api/documents/batch-folder")
-async def batch_assign_folder(req: BatchFolderRequest) -> dict:
+async def batch_assign_folder(req: BatchFolderRequest, request: Request) -> dict:
     """将多条知识库数据一键划分到同一个文件夹."""
+    _require_admin(request)
     await runtime.ensure_ready()
     folder = req.folder.strip() or "未分类"
     updated = 0
@@ -1090,8 +1470,9 @@ async def batch_assign_folder(req: BatchFolderRequest) -> dict:
 
 
 @app.post("/api/folders")
-async def create_folder(req: FolderCreateRequest) -> dict:
+async def create_folder(req: FolderCreateRequest, request: Request) -> dict:
     """新建一个知识库文件夹."""
+    _require_admin(request)
     await runtime.ensure_ready()
     name = req.name.strip()
     if not name:
@@ -1213,36 +1594,41 @@ async def _delete_folder_impl(target_name: str, delete_docs: bool = False) -> di
 
 
 @app.post("/api/folders/rename")
-async def rename_folder_post(req: FolderRenameRequest) -> dict:
+async def rename_folder_post(req: FolderRenameRequest, request: Request) -> dict:
     """通过 JSON 请求体重命名知识库文件夹（兼容含特殊字符或中文的文件夹名）."""
+    _require_admin(request)
     await runtime.ensure_ready()
     return _rename_folder_impl(req.old_name, req.new_name)
 
 
 @app.post("/api/folders/delete")
-async def delete_folder_post(req: FolderDeleteRequest) -> dict:
+async def delete_folder_post(req: FolderDeleteRequest, request: Request) -> dict:
     """通过 JSON 请求体删除文件夹（支持仅取消分组或连同内部文件一起删除）."""
+    _require_admin(request)
     await runtime.ensure_ready()
     return await _delete_folder_impl(req.name, delete_docs=req.delete_docs)
 
 
 @app.patch("/api/folders/{folder_name}")
-async def rename_folder(folder_name: str, req: FolderCreateRequest) -> dict:
+async def rename_folder(folder_name: str, req: FolderCreateRequest, request: Request) -> dict:
     """重命名知识库文件夹，并同步更新该文件夹下所有文档/图像的分组归属."""
+    _require_admin(request)
     await runtime.ensure_ready()
     return _rename_folder_impl(folder_name, req.name)
 
 
 @app.delete("/api/folders/{folder_name}")
-async def delete_folder(folder_name: str, delete_docs: bool = False) -> dict:
+async def delete_folder(folder_name: str, request: Request, delete_docs: bool = False) -> dict:
     """删除文件夹（默认仅取消分组、原文档归入「未分类」；delete_docs=true 时一并删除其中文件）."""
+    _require_admin(request)
     await runtime.ensure_ready()
     return await _delete_folder_impl(folder_name, delete_docs=delete_docs)
 
 
 @app.get("/api/documents/{doc_id}")
-async def get_document_detail(doc_id: str) -> dict:
+async def get_document_detail(doc_id: str, request: Request) -> dict:
     """获取知识库中任意文档或图像的详情、原文件链接及全部分块正文，供前端打开预览."""
+    _require_admin(request)
     await runtime.ensure_ready()
 
     matched_entry: dict | None = None
@@ -1310,12 +1696,13 @@ async def get_document_detail(doc_id: str) -> dict:
 
 
 @app.delete("/api/documents/{doc_id}")
-async def delete_custom_document(doc_id: str) -> dict:
+async def delete_custom_document(doc_id: str, request: Request) -> dict:
     """删除任意知识库文档（支持上传文件、文本导入与内置示例文档）."""
+    _require_admin(request)
     await runtime.ensure_ready()
     for file_id, entry in list(UPLOAD_REGISTRY.items()):
         if entry.get("doc_id") == doc_id:
-            return await delete_uploaded_file(file_id)
+            return await delete_uploaded_file(file_id, request)
 
     before = len(runtime.custom_chunks)
     runtime.custom_chunks = [c for c in runtime.custom_chunks if c.doc_id != doc_id]
@@ -1344,8 +1731,9 @@ async def delete_custom_document(doc_id: str) -> dict:
 
 
 @app.post("/api/kb/clear")
-async def clear_all_knowledge() -> dict:
+async def clear_all_knowledge(request: Request) -> dict:
     """一键清空全部知识库（移除所有上传文件、导入文本及内置示例，归零为纯净空白库）."""
+    _require_admin(request)
     await runtime.ensure_ready()
     for entry in list(UPLOAD_REGISTRY.values()):
         _delete_upload_file(entry)
@@ -1365,8 +1753,9 @@ async def clear_all_knowledge() -> dict:
 
 
 @app.post("/api/kb/restore-seeds")
-async def restore_seed_knowledge() -> dict:
+async def restore_seed_knowledge(request: Request) -> dict:
     """一键恢复默认内置示例文档与架构图."""
+    _require_admin(request)
     await runtime.ensure_ready()
     runtime.deleted_seed_doc_ids.clear()
     await runtime.rebuild_index()
@@ -1398,7 +1787,8 @@ def _write_api_key_to_env(key: str | None) -> None:
 
 
 @app.post("/api/config/apikey")
-async def update_api_key(req: ApiKeyUpdateRequest) -> dict:
+async def update_api_key(req: ApiKeyUpdateRequest, request: Request) -> dict:
+    _require_admin(request)
     if not _allow_key_update():
         raise HTTPException(status_code=403, detail="服务端已锁定密钥修改（LUMINA_ALLOW_KEY_UPDATE=0）")
 
@@ -1474,30 +1864,64 @@ async def _drain_task_events(
 
 @app.post("/api/agent/stream")
 @app.post("/api/research/stream")
-async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
-    """统一 SSE 流式入口：根据意图自动路由至『日常多轮对话 Agent』或『StateGraph 深度研究引擎』，支持逐 Token 流式输出与随时中断."""
+async def stream_agent(req: AgentStreamRequest, request: Request) -> StreamingResponse:
+    """统一 SSE 流式入口：根据意图自动路由至『日常多轮对话 Agent』或『StateGraph 深度研究引擎』，支持管理员与访客严格数据隔离、深度思考链与逐 Token 流式输出."""
     await runtime.ensure_ready()
+    is_guest = _is_guest(request)
+    if is_guest:
+        sb = _get_guest_sandbox(request, create=False)
+        active_uploads = sb.uploads
+        active_retriever = sb.retriever
+        active_chat_agent = sb.chat_agent
+        active_research_agent = sb.agent
+        active_folders: list[str] = []
+    else:
+        active_uploads = UPLOAD_REGISTRY
+        active_retriever = runtime.retriever
+        active_chat_agent = runtime.chat_agent
+        active_research_agent = runtime.agent
+        active_folders = runtime.all_folders()
 
     async def _event_gen() -> AsyncIterator[str]:
         tracer = TraceCollector()
         event_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        think_t0: float | None = None
+        think_t1: float | None = None
+
+        def push_reasoning(piece: str) -> None:
+            nonlocal think_t0, think_t1
+            if piece:
+                now_p = time.perf_counter()
+                if think_t0 is None:
+                    think_t0 = now_p
+                think_t1 = now_p
+                event_queue.put_nowait({"type": "reasoning_delta", "delta": piece})
 
         def push_token(piece: str) -> None:
+            nonlocal think_t1
             if piece:
+                if think_t0 is not None and think_t1 is None:
+                    think_t1 = time.perf_counter()
                 event_queue.put_nowait({"type": "token_delta", "delta": piece})
+
+        def calc_reasoning_ms() -> int:
+            if think_t0 is None:
+                return 0
+            end_p = think_t1 if think_t1 is not None else time.perf_counter()
+            return max(100, int((end_p - think_t0) * 1000))
 
         try:
             raw_q = req.query.strip()
             image_uris = [
-                UPLOAD_REGISTRY[fid]["data_uri"]
+                active_uploads[fid]["data_uri"]
                 for fid in req.attachments
                 for _ in (0,)
-                if fid in UPLOAD_REGISTRY and UPLOAD_REGISTRY[fid].get("data_uri")
+                if fid in active_uploads and active_uploads[fid].get("data_uri")
             ]
             doc_entries = [
-                UPLOAD_REGISTRY[fid]
+                active_uploads[fid]
                 for fid in req.attachments
-                if fid in UPLOAD_REGISTRY and UPLOAD_REGISTRY[fid].get("kind") == "document"
+                if fid in active_uploads and active_uploads[fid].get("kind") == "document"
             ]
 
             if not raw_q and not image_uris and not doc_entries:
@@ -1528,6 +1952,8 @@ async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
                     "route": "vision",
                     "route_reason": reason,
                     "reply_markdown": vresp.content.strip(),
+                    "reasoning_content": "",
+                    "reasoning_ms": 0,
                     "used_tools": [{"name": "vision_understanding", "arguments": "", "output": ""}],
                     "trace": tracer.summary(),
                 }
@@ -1539,14 +1965,14 @@ async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
                 names = "、".join(e.get("filename", "上传文档") for e in doc_entries)
                 effective_query = f"{names} 核心内容要点"
 
-            explicit_folder = req.folder.strip() or None
-            inferred_folder = None if explicit_folder else _infer_folder_from_query(effective_query, runtime.all_folders())
+            explicit_folder = None if is_guest else (req.folder.strip() or None)
+            inferred_folder = None if (is_guest or explicit_folder) else _infer_folder_from_query(effective_query, active_folders)
             target_folder = explicit_folder or inferred_folder
 
             with tracer.start_span("router:intent_classify", kind="node", requested_mode=req.agent_mode):
                 route, route_reason = IntentRouter.decide_route(
                     query=effective_query,
-                    retriever=runtime.retriever,
+                    retriever=active_retriever,
                     requested_mode="research" if (doc_entries and req.agent_mode == "auto") else req.agent_mode,
                 )
             if route == "research" and target_folder:
@@ -1554,19 +1980,23 @@ async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
                 route_reason = f"{route_reason} · {tag}文件夹「{target_folder}」"
             if req.web_search:
                 route_reason = f"{route_reason} · 🌐 联网已开启"
+            if req.deep_thinking:
+                route_reason = f"{route_reason} · 💭 深度思考已开启"
 
-            yield f"data: {json.dumps({'type': 'route_decision', 'route': route, 'reason': route_reason, 'web_search': req.web_search}, ensure_ascii=False)}\n\n"
+            yield f"data: {json.dumps({'type': 'route_decision', 'route': route, 'reason': route_reason, 'web_search': req.web_search, 'deep_thinking': req.deep_thinking}, ensure_ascii=False)}\n\n"
 
             if route == "chat":
                 hist_dicts = [{"role": h.role, "content": h.content} for h in req.history]
                 box = {}
                 async for sse_chunk in _drain_task_events(
-                    runtime.chat_agent.chat_turn(
+                    active_chat_agent.chat_turn(
                         user_message=effective_query,
                         history=hist_dicts,
                         report_style=req.report_style,
                         enable_web_search=req.web_search,
+                        enable_thinking=req.deep_thinking,
                         on_token=push_token,
+                        on_reasoning=push_reasoning,
                         tracer=tracer,
                     ),
                     event_queue,
@@ -1578,26 +2008,31 @@ async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
                     "type": "chat_reply",
                     "route": "chat",
                     "web_search": req.web_search,
+                    "deep_thinking": req.deep_thinking,
                     "route_reason": route_reason,
                     "reply_markdown": chat_res["reply"],
+                    "reasoning_content": chat_res.get("reasoning") or "",
+                    "reasoning_ms": calc_reasoning_ms() if chat_res.get("reasoning") else 0,
                     "used_tools": chat_res["used_tools"],
                     "trace": tracer.summary(),
                 }
                 yield f"data: {json.dumps(done_chat, ensure_ascii=False)}\n\n"
                 return
 
-            # route == "research"：走四节点 StateGraph 深度知识库研究流（Reporter 阶段实时流式吐字）
-            runtime.agent.max_iterations = req.max_iterations
+            # route == "research"：走四节点 StateGraph 深度知识库研究流（Reporter 阶段实时流式吐字与深度思考）
+            active_research_agent.max_iterations = req.max_iterations
 
             async def _collect_research():
                 last_state = None
-                async for ev, state in runtime.agent.research_stream(
+                async for ev, state in active_research_agent.research_stream(
                     query=effective_query,
                     retrieval_mode=req.retrieval_mode,
                     report_style=req.report_style,
                     folder=target_folder,
                     enable_web_search=req.web_search,
+                    enable_thinking=req.deep_thinking,
                     on_token=push_token,
+                    on_reasoning=push_reasoning,
                     tracer=tracer,
                 ):
                     last_state = state
@@ -1629,8 +2064,11 @@ async def stream_agent(req: AgentStreamRequest) -> StreamingResponse:
                     "type": "final_report",
                     "route": "research",
                     "web_search": req.web_search,
+                    "deep_thinking": req.deep_thinking,
                     "route_reason": route_reason,
                     "report_markdown": final_state.report_markdown,
+                    "reasoning_content": final_state.reasoning_content or "",
+                    "reasoning_ms": calc_reasoning_ms() if final_state.reasoning_content else 0,
                     "verified_citations": final_state.verified_citations,
                     "hallucinated_citations": final_state.hallucinated_citations,
                     "sub_queries": final_state.sub_queries,
