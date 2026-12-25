@@ -1221,6 +1221,14 @@ function renderMarkdown(md) {
   return html.join("\n");
 }
 
+function updateMemoryCounter() {
+  const turns = chatHistory.filter((m) => m.role === "assistant").length;
+  if (elMemoryTag) {
+    elMemoryTag.textContent = `记忆 ${turns} 轮`;
+    elMemoryTag.classList.toggle("hidden", turns === 0);
+  }
+}
+
 function applyRoleUI(role, data) {
   currentUserRole = role === "guest" ? "guest" : "admin";
   const isGuest = currentUserRole === "guest";
