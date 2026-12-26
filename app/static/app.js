@@ -3780,7 +3780,7 @@ function renderProposalCards() {
   const box = document.getElementById("evoProposalList");
   if (!box) return;
   if (!pendingProposalsCache.length) {
-    box.innerHTML = `<div class="empty-small">点击上方「找新灵感」，我会先去 GitHub 和 B站挑出 3 个美化或实用方案（附原网址），你感兴趣再决定做不做。</div>`;
+    box.innerHTML = `<div class="empty-small">点击上方「找新灵感」，仅从近 1 年内的 GitHub / B站新项目中挑选高实用工具与美化方案（附原网址），你感兴趣再制作。</div>`;
     return;
   }
   const catNames = {
@@ -3894,7 +3894,7 @@ async function fetchNewProposals({ modeOrigin = "manual", triggerBtn = null } = 
   }
   if (stepsBox && modeOrigin === "manual") {
     stepsBox.classList.remove("hidden");
-    stepsBox.innerHTML = `<div class="evo-step-line">正在从 GitHub 与 B站筛选美化及实用灵感（约 5 秒）…</div>`;
+    stepsBox.innerHTML = `<div class="evo-step-line">正在从 GitHub 与 B站筛选近 1 年内的实用及美化新项目（约 5~10 秒）…</div>`;
   }
 
   try {
