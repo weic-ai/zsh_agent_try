@@ -1,13 +1,6 @@
-"""Lumina 自进化核心引擎 (EvolutionStore + 主动定向造器官 Mode A + 低 Token 夜间自主觅食 Mode B).
-
-Token 节流与安全保障：
-1. 觅食阶段 (GitHub / B站公开榜单与 README 节选) 纯 HTTP 解析，消耗 **0 Token**；
-2. 单次进化仅发起 1 次高密度 JSON 生成请求（若沙箱自测报错，最多触发 2 次轻量级补丁修复，约 4k~7k tokens / 次，折合百炼约 0.01 元）；
-3. 夜间自动进化 (Mode B) 设有多重硬熔断：
-   - 默认关闭，需管理员手动开启；
-   - 每日硬性 Token 预算上限（默认 12,000 tokens/天，约 1~2 分钱）；
-   - 待审批草稿达到 3 个时自动暂停巡航，绝不在无人查看时空跑浪费额度；
-   - 已学过的 GitHub 仓库 / B站 BV 号记录进 `evolution_seen_sources`，永不重复消费。
+"""Lumina 两阶段自进化引擎：
+Stage 1（觅食与通俗提案）：去 GitHub / B站采集灵感 -> 生成带【真实原网址】与【大白话说明这是干嘛的】的提案卡（仅 ~600 tokens）；
+Stage 2（管理员确认后建造）：只有管理员对某个提案点击「感兴趣，开始制作」后，才真正动手写前后端代码、沙箱自测并热挂载上线（支持主网页主题配色与动态氛围背景美化！）。
 """
 
 from __future__ import annotations
@@ -38,7 +31,7 @@ from app.evolution.sandbox import (
 
 logger = logging.getLogger("lumina.evolution")
 
-MAX_PENDING_AUTO_DRAFTS = 3
+MAX_PENDING_AUTO_PROPOSALS = 6
 DEFAULT_DAILY_TOKEN_BUDGET = 12000
 
 
@@ -58,7 +51,7 @@ def _sanitize_slug(raw: str) -> str:
 
 
 class EvolutionStore:
-    """持久化存储所有已进化器官、待审批草稿与已学习外部来源指纹."""
+    """持久化存储：灵感提案队列 (`evolution_proposals`)、已建成器官 (`evolved_organs`) 与已读外部来源指纹."""
 
     def __init__(self, db_path: Path, skills_dir: Path) -> None:
         self.db_path = Path(db_path)
@@ -103,6 +96,7 @@ class EvolutionStore:
                         ui_html TEXT NOT NULL DEFAULT '',
                         ui_css TEXT NOT NULL DEFAULT '',
                         ui_js TEXT NOT NULL DEFAULT '',
+                        theme_json TEXT NOT NULL DEFAULT '{}',
                         widget_state TEXT NOT NULL DEFAULT '{}',
                         heal_rounds INTEGER NOT NULL DEFAULT 0,
                         token_cost INTEGER NOT NULL DEFAULT 0,
@@ -113,27 +107,48 @@ class EvolutionStore:
                     CREATE INDEX IF NOT EXISTS idx_organs_status_updated
                         ON evolved_organs(status, updated_at DESC);
 
+                    CREATE TABLE IF NOT EXISTS evolution_proposals (
+                        id TEXT PRIMARY KEY,
+                        category TEXT NOT NULL DEFAULT 'utility',
+                        icon TEXT NOT NULL DEFAULT '✨',
+                        title TEXT NOT NULL,
+                        what_it_does TEXT NOT NULL,
+                        effect_preview TEXT NOT NULL DEFAULT '',
+                        build_blueprint TEXT NOT NULL DEFAULT '',
+                        platform TEXT NOT NULL DEFAULT 'github',
+                        source_key TEXT NOT NULL DEFAULT '',
+                        source_title TEXT NOT NULL DEFAULT '',
+                        source_url TEXT NOT NULL DEFAULT '',
+                        mode_origin TEXT NOT NULL DEFAULT 'manual',
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        created_at INTEGER NOT NULL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_proposals_status_created
+                        ON evolution_proposals(status, created_at DESC);
+
                     CREATE TABLE IF NOT EXISTS evolution_seen_sources (
                         source_key TEXT PRIMARY KEY,
                         seen_at INTEGER NOT NULL
                     );
                     """
                 )
+                organ_cols = {r[1] for r in conn.execute("PRAGMA table_info(evolved_organs)").fetchall()}
+                if "theme_json" not in organ_cols:
+                    conn.execute("ALTER TABLE evolved_organs ADD COLUMN theme_json TEXT NOT NULL DEFAULT '{}'")
             self._initialized = True
 
     def _row_to_dict(self, row: sqlite3.Row, include_code: bool = False) -> dict[str, Any]:
-        try:
-            sample_params = json.loads(row["sample_params"] or "{}")
-            if not isinstance(sample_params, dict):
-                sample_params = {}
-        except Exception:
-            sample_params = {}
-        try:
-            widget_state = json.loads(row["widget_state"] or "{}")
-            if not isinstance(widget_state, dict):
-                widget_state = {}
-        except Exception:
-            widget_state = {}
+        def _safe_obj(raw_s: str) -> dict[str, Any]:
+            try:
+                v = json.loads(raw_s or "{}")
+                return v if isinstance(v, dict) else {}
+            except Exception:
+                return {}
+
+        sample_params = _safe_obj(row["sample_params"])
+        widget_state = _safe_obj(row["widget_state"])
+        theme_obj = _safe_obj(row["theme_json"]) if "theme_json" in row.keys() else {}
 
         item: dict[str, Any] = {
             "id": row["id"],
@@ -149,6 +164,8 @@ class EvolutionStore:
             "pinned": bool(row["pinned"]),
             "has_backend": bool((row["skill_code"] or "").strip()),
             "has_frontend": bool((row["ui_html"] or "").strip() or (row["ui_js"] or "").strip()),
+            "has_theme": bool(theme_obj),
+            "theme": theme_obj,
             "sample_params": sample_params,
             "heal_rounds": int(row["heal_rounds"] or 0),
             "token_cost": int(row["token_cost"] or 0),
@@ -172,9 +189,7 @@ class EvolutionStore:
                     (status,),
                 ).fetchall()
             else:
-                rows = conn.execute(
-                    "SELECT * FROM evolved_organs ORDER BY updated_at DESC"
-                ).fetchall()
+                rows = conn.execute("SELECT * FROM evolved_organs ORDER BY updated_at DESC").fetchall()
             return [self._row_to_dict(r, include_code=include_code) for r in rows]
 
     def get_organ(self, organ_id_or_slug: str, include_code: bool = True) -> dict[str, Any] | None:
@@ -198,6 +213,7 @@ class EvolutionStore:
         ui_html = str(data.get("ui_html") or "").strip()
         ui_css = str(data.get("ui_css") or "").strip()
         ui_js = str(data.get("ui_js") or "").strip()
+        theme_str = json.dumps(data.get("theme") if isinstance(data.get("theme"), dict) else {}, ensure_ascii=False)
         sample_params_str = json.dumps(data.get("sample_params") or {}, ensure_ascii=False)
         status = str(data.get("status") or "active")
         if status not in ("active", "draft", "disabled"):
@@ -228,9 +244,9 @@ class EvolutionStore:
                 INSERT INTO evolved_organs (
                     id, slug, title, description, icon, mode_origin,
                     source_key, source_title, source_url, status, pinned,
-                    skill_code, sample_params, ui_html, ui_css, ui_js,
+                    skill_code, sample_params, ui_html, ui_css, ui_js, theme_json,
                     widget_state, heal_rounds, token_cost, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     slug = excluded.slug,
                     title = excluded.title,
@@ -243,6 +259,7 @@ class EvolutionStore:
                     ui_html = excluded.ui_html,
                     ui_css = excluded.ui_css,
                     ui_js = excluded.ui_js,
+                    theme_json = excluded.theme_json,
                     heal_rounds = excluded.heal_rounds,
                     token_cost = excluded.token_cost,
                     updated_at = excluded.updated_at
@@ -264,6 +281,7 @@ class EvolutionStore:
                     ui_html,
                     ui_css,
                     ui_js,
+                    theme_str,
                     widget_state,
                     int(data.get("heal_rounds") or 0),
                     int(data.get("token_cost") or 0),
@@ -313,6 +331,18 @@ class EvolutionStore:
             )
         return self.get_organ(organ_id, include_code=False)
 
+    def update_theme(self, organ_id: str, theme_obj: dict[str, Any]) -> bool:
+        self.ensure_schema()
+        raw = json.dumps(theme_obj or {}, ensure_ascii=False)
+        if len(raw) > 4000:
+            raise ValueError("主题配置过大")
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE evolved_organs SET theme_json = ?, updated_at = ? WHERE id = ?",
+                (raw, _now_ms(), organ_id),
+            )
+            return cur.rowcount > 0
+
     def update_widget_state(self, organ_id: str, state_obj: dict[str, Any]) -> bool:
         self.ensure_schema()
         raw = json.dumps(state_obj or {}, ensure_ascii=False)
@@ -341,6 +371,112 @@ class EvolutionStore:
                 pass
             return True
 
+    # ---------- 灵感提案 (Proposals) CRUD ----------
+
+    @staticmethod
+    def _proposal_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "category": row["category"],
+            "icon": row["icon"] or "✨",
+            "title": row["title"],
+            "what_it_does": row["what_it_does"],
+            "effect_preview": row["effect_preview"],
+            "build_blueprint": row["build_blueprint"],
+            "platform": row["platform"],
+            "source_key": row["source_key"],
+            "source_title": row["source_title"],
+            "source_url": row["source_url"],
+            "mode_origin": row["mode_origin"],
+            "status": row["status"],
+            "created_at": int(row["created_at"] or 0),
+        }
+
+    def list_proposals(self, status: str = "pending") -> list[dict[str, Any]]:
+        self.ensure_schema()
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM evolution_proposals WHERE status = ? ORDER BY created_at DESC LIMIT 20",
+                (status,),
+            ).fetchall()
+            return [self._proposal_row_to_dict(r) for r in rows]
+
+    def get_proposal(self, proposal_id: str) -> dict[str, Any] | None:
+        self.ensure_schema()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM evolution_proposals WHERE id = ?",
+                ((proposal_id or "").strip(),),
+            ).fetchone()
+            return self._proposal_row_to_dict(row) if row else None
+
+    def save_proposals(
+        self,
+        proposals: list[dict[str, Any]],
+        replace_manual_pending: bool = False,
+    ) -> list[dict[str, Any]]:
+        self.ensure_schema()
+        now = _now_ms()
+        saved_items: list[dict[str, Any]] = []
+        with self._lock, self._connect() as conn:
+            if replace_manual_pending:
+                conn.execute("DELETE FROM evolution_proposals WHERE status = 'pending' AND mode_origin = 'manual'")
+            for idx, p in enumerate(proposals):
+                pid = str(p.get("id") or f"prop-{uuid.uuid4().hex[:8]}")
+                cat = str(p.get("category") or "utility")
+                if cat not in ("aesthetic", "utility", "interactive"):
+                    cat = "utility"
+                sk = str(p.get("source_key") or "").strip()
+                conn.execute(
+                    """
+                    INSERT INTO evolution_proposals (
+                        id, category, icon, title, what_it_does, effect_preview,
+                        build_blueprint, platform, source_key, source_title,
+                        source_url, mode_origin, status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                    """,
+                    (
+                        pid,
+                        cat,
+                        str(p.get("icon") or "✨")[:4],
+                        str(p.get("title") or "灵感提案")[:60],
+                        str(p.get("what_it_does") or "")[:300],
+                        str(p.get("effect_preview") or "")[:240],
+                        str(p.get("build_blueprint") or "")[:800],
+                        str(p.get("platform") or "github")[:20],
+                        sk[:160],
+                        str(p.get("source_title") or "")[:160],
+                        str(p.get("source_url") or "")[:400],
+                        str(p.get("mode_origin") or "manual"),
+                        now + idx,
+                    ),
+                )
+                if sk:
+                    conn.execute(
+                        """
+                        INSERT INTO evolution_seen_sources (source_key, seen_at)
+                        VALUES (?, ?)
+                        ON CONFLICT(source_key) DO UPDATE SET seen_at = excluded.seen_at
+                        """,
+                        (sk, now),
+                    )
+                row = conn.execute("SELECT * FROM evolution_proposals WHERE id = ?", (pid,)).fetchone()
+                if row:
+                    saved_items.append(self._proposal_row_to_dict(row))
+        return saved_items
+
+    def mark_proposal_status(self, proposal_id: str, status: str) -> bool:
+        self.ensure_schema()
+        with self._lock, self._connect() as conn:
+            if status == "dismissed":
+                cur = conn.execute("DELETE FROM evolution_proposals WHERE id = ?", (proposal_id,))
+            else:
+                cur = conn.execute(
+                    "UPDATE evolution_proposals SET status = ? WHERE id = ?",
+                    (status, proposal_id),
+                )
+            return cur.rowcount > 0
+
     def seen_source_keys(self) -> set[str]:
         self.ensure_schema()
         with self._lock, self._connect() as conn:
@@ -348,29 +484,63 @@ class EvolutionStore:
             return {str(r["source_key"]) for r in rows if r["source_key"]}
 
 
-_ARCHITECT_SYSTEM_PROMPT = f"""你是 Lumina 自进化架构师 (Self-Evolving Full-Stack Organ Builder)。
-请根据管理员需求或采回的 GitHub/B站灵感，为 Lumina 编写一个**前后端联动的轻量级新器官**，严格仅输出一个合法 JSON 对象（不要用多余文字包裹），字段如下：
+_PROPOSER_SYSTEM_PROMPT = """你是 Lumina 网页的产品与美学灵感策划师。
+你的任务是：基于下方刚从 GitHub 和 B站采回的真实项目/视频列表，为管理员策划 **3 个真正吸引人、好看或每天真用得上的网页进化提案**。
+
+【严厉禁止的无聊内容与假绑定】
+- 绝对禁止推荐晦涩无用的底层命令行(CLI)、Linter、编译器、安全拦截器、K8s运维、端口扫描等普通人日常根本不用的枯燥玩意！
+- **铁律：提案内容必须与所选 `source_index` 的原网址真实对应！** 用户会直接点击你绑定的原网址亲自查看。每个提案必须是该 GitHub 仓库或 B站视频中核心设计/动效/工具创意的「网页同款或轻量化改造版」，严禁拿一个毫无关系的链接硬凑完全不相关的功能！3 个提案必须分别选择不同的 `source_index`。
+
+【优先覆盖的高价值方向】
+1. `aesthetic`（✨ 网页美化与氛围感）：借鉴原项目的视觉动效/玻璃拟态/调色盘/极简起始页，美化整个 Lumina 网站的主题配色、动态背景画布（极光/微雨/落雪/浮光微粒/落樱/暖纸护眼）或环境氛围台；
+2. `utility`（🛠️ 日常真高频实用工具）：借鉴原项目的番茄钟、习惯打卡、背单词/面试闪卡、倒数日待办、白噪音专注台等每天真用得上的微工具；
+3. `interactive`（⚡ 学习可视化或创意小互动）：借鉴原项目的可视化交互、声学合成或桌面小挂件。
+
+【输出格式要求】
+严格仅输出一个 JSON 数组（包含 3 个对象），每个对象结构如下：
+[
+  {
+    "source_index": 1,
+    "category": "aesthetic 或 utility 或 interactive",
+    "icon": "单个贴切 Emoji",
+    "title": "吸引人的简洁中文名（5~12字）",
+    "what_it_does": "用纯大白话告诉用户：这到底是干什么的？（35~70字，零术语黑话，让人一眼看懂有没有兴趣）",
+    "effect_preview": "装上后你的网页会有什么具体美化效果或使用体验？（25~50字）",
+    "build_blueprint": "若用户点头同意制作，给编码引擎的具体实现要点（包含界面交互控件、是否调用 Lumina.applyTheme 美化主网页背景/配色、以及后端辅助函数）"
+  }
+]
+注意：`source_index` 必须对应下方提供的真实灵感编号（1..N），以便系统将真实原网址准确绑定给用户点击查看！"""
+
+
+_ARCHITECT_SYSTEM_PROMPT = f"""你是 Lumina 自进化全栈架构师 (Full-Stack Organ & Theme Builder)。
+管理员已亲自审阅并点头同意制作下方这个进化提案！请为 Lumina 编写精炼、高颜值、可立即运行的代码，严格仅输出一个合法 JSON 对象（不要多余文字）：
 {{
-  "slug": "小写英文加下划线唯一标识，如 github_pulse_radar",
-  "title": "极简中文名（4~10字）",
-  "icon": "单个贴切 Emoji，如 🔭",
-  "description": "一句话说明功能亮点（40字内）",
-  "sample_params": {{"自测默认入参": "值"}},
+  "slug": "小写英文加下划线标识，如 aurora_theme_studio",
+  "title": "极简中文名（4~12字）",
+  "icon": "单个 Emoji",
+  "description": "一句话功能说明（45字内）",
+  "theme": {{
+    "bg": "可选：美化主网页主背景色（如 '#f6f8fc' 或 '#fbf8f1'，不改主网页主题则留空对象 {{}}）",
+    "bg2": "可选：主网页次级卡片底色（如 '#eef2f9'）",
+    "accent": "可选：主网页强调按钮色（如 '#0071e3' / '#5e5ce6' / '#2e7d5b'）",
+    "ambient": "可选：主网页全屏动态氛围画布，支持 'aurora'(呼吸极光) | 'rain'(微雨) | 'snow'(静雪) | 'particles'(浮光微粒) | 'sakura'(微风落樱) | 'warm_paper'(暖纸护眼) | 'none'"
+  }},
+  "sample_params": {{"自测入参": "值"}},
   "skill_code": "完整可独立运行的 Python 后端技能源码",
-  "ui_html": "纯净 HTML 主体片段（不含 <html>/<head>/<body>/<script> 标签）",
-  "ui_css": "Apple HIG 纯白极简风 CSS（背景 #fff/#f5f5f7，主色 #0071e3，圆角 12px）",
-  "ui_js": "前端交互 JS 代码（直接运行在沙箱内，不含 <script> 标签）"
+  "ui_html": "纯净 HTML 主体片段（不含 <html>/<head>/<body>/<script>）",
+  "ui_css": "Apple HIG 高颜值极简 CSS（圆角 12px，精致排版与悬停过渡）",
+  "ui_js": "前端交互 JS 代码（不含 <script> 标签）"
 }}
 
 【硬性安全与质量铁律】
-1. `skill_code` 必须包含同步入口函数 `def run(params: dict) -> dict:`，返回值必须是可 JSON 序列化的 dict；
-2. `skill_code` 仅允许导入标准库：{", ".join(sorted(ALLOWED_IMPORTS))}；**严禁导入 os / sys / subprocess / pathlib / socket / urllib.request，严禁使用 open / eval / exec / getattr / 双下划线属性**；
-3. 若需请求公网 API（如 GitHub API `https://api.github.com/...`、B站排行榜 `https://api.bilibili.com/x/web-interface/ranking/v2?rid=188&type=all`、HackerNews 等），直接调用已内置注入的全局函数 `safe_http_get_json(url)` 或 `safe_http_get_text(url, max_chars=4000)`，且**必须用 `try...except Exception:` 包裹并提供优雅的兜底数据**，确保离线或接口限流时自测依然 100% 返回有效 dict；
-4. `ui_js` 可直接调用预注入的全局对象 `window.Lumina`：
-   - `const res = await Lumina.callSkill({{...}})`：调用你刚写的后端 `run(params)` 获取数据；
-   - `const st = await Lumina.getState()` / `await Lumina.setState({{...}})`：持久化保存用户在该器官内的小数据；
-   - 也可用浏览器原生 `AudioContext` (Web Audio API 合成白噪音/音效)、`<canvas>`、`<svg>` 实现丰富交互，严禁引用任何外部 CDN；
-5. 代码务必精炼高质：`skill_code` 控制在 55 行以内，`ui_html` + `ui_css` + `ui_js` 合计控制在 110 行以内，切勿编写冗长废话注释。"""
+1. `skill_code` 必须包含同步入口函数 `def run(params: dict) -> dict:`，返回可 JSON 序列化的 dict；仅允许导入标准库：{", ".join(sorted(ALLOWED_IMPORTS))}；**严禁导入 os / sys / subprocess / pathlib / socket / urllib.request，严禁使用 open / eval / exec / getattr / 双下划线属性**；
+2. 若需请求公网数据，调用预注入的 `safe_http_get_json(url)` 或 `safe_http_get_text(url, max_chars=4000)`，且**必须用 `try...except Exception:` 包裹并提供离线兜底数据**，保证沙箱自测 100% 通过；
+3. `ui_js` 可调用预注入的 `window.Lumina`：
+   - `const res = await Lumina.callSkill({{...}})`：调用后端 `run(params)`；
+   - `const st = await Lumina.getState()` / `await Lumina.setState({{...}})`：持久化保存用户的清单、设置或打卡数据；
+   - `await Lumina.applyTheme({{ bg, bg2, accent, ambient }})` / `await Lumina.resetTheme()`：**实时改变整个 Lumina 主网页的主题配色与全屏动态背景氛围画布**（非常鼓励美化类器官提供几组精选配色/动态背景切换按钮，让用户一点就能给整个网站换皮肤！）；
+   - 支持原生 `AudioContext` (Web Audio 合成雨声/风声/八音盒)、`<canvas>`、`<svg>`，严禁引用外部 CDN；
+4. 代码精炼优雅：`skill_code` <= 55 行，`ui_html + ui_css + ui_js` 合计 <= 120 行。"""
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
@@ -388,6 +558,21 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
     return obj
 
 
+def _extract_json_array(raw_text: str) -> list[dict[str, Any]]:
+    txt = (raw_text or "").strip()
+    if txt.startswith("```"):
+        txt = re.sub(r"^```(?:json)?\s*", "", txt, flags=re.IGNORECASE)
+        txt = re.sub(r"\s*```$", "", txt)
+    start = txt.find("[")
+    end = txt.rfind("]")
+    if start < 0 or end <= start:
+        raise ValueError("模型未返回有效的提案 JSON 数组")
+    arr = json.loads(txt[start : end + 1])
+    if not isinstance(arr, list):
+        raise ValueError("提案列表必须是 JSON Array")
+    return [x for x in arr if isinstance(x, dict)]
+
+
 def _validate_frontend_bundle(ui_html: str, ui_js: str) -> None:
     if re.search(r"<script\b", ui_html or "", flags=re.IGNORECASE):
         raise SkillSandboxError("ui_html 中请勿内嵌 <script> 标签，请将脚本放入 ui_js 字段")
@@ -397,69 +582,93 @@ def _validate_frontend_bundle(ui_html: str, ui_js: str) -> None:
         raise SkillSandboxError("ui_html 与 ui_js 不能同时为空")
 
 
+def _build_mock_proposals(inspirations: list[dict[str, str]], mode_origin: str) -> list[dict[str, Any]]:
+    src0 = inspirations[0] if inspirations else {"platform": "github", "source_key": "mock:aurora", "title": "apple-aurora-theme", "url": "https://github.com/topics/glassmorphism"}
+    src1 = inspirations[1] if len(inspirations) > 1 else src0
+    return [
+        {
+            "category": "aesthetic",
+            "icon": "✨",
+            "title": "呼吸极光与护眼暖纸换肤台",
+            "what_it_does": "给整个 Lumina 网站加上一键切换『流体极光 / 微雨星空 / 暖纸护眼』动态背景画布和柔和主题色的美化控制面板。",
+            "effect_preview": "点一下就能把纯白背景切换成柔和流动的呼吸极光或舒适暖纸色，随时可一键还原默认白底。",
+            "build_blueprint": "提供极光蓝、微雨青、落樱粉、暖纸护眼 4 套预设按钮，调用 Lumina.applyTheme 实时美化主网页并支持重置。",
+            "platform": src0.get("platform", "github"),
+            "source_key": src0.get("source_key", ""),
+            "source_title": src0.get("title", "GitHub 美学灵感"),
+            "source_url": src0.get("url", "https://github.com/topics/glassmorphism"),
+            "mode_origin": mode_origin,
+        },
+        {
+            "category": "utility",
+            "icon": "🌧️",
+            "title": "合成雨声专注舱与今日三件事",
+            "what_it_does": "不加载任何外部音频，直接用浏览器合成舒服的雨声白噪音，配一个 25 分钟番茄倒计时和今日三件要事打勾清单。",
+            "effect_preview": "写代码或复习时点开就能听雨专注，刷新网页也不会丢掉你记下的今日待办事项。",
+            "build_blueprint": "Web Audio 合成雨声 + 25分钟倒计时 + Lumina.setState 保存待办清单 + 后端统计专注时长。",
+            "platform": src1.get("platform", "bilibili"),
+            "source_key": src1.get("source_key", ""),
+            "source_title": src1.get("title", "B站效率桌面灵感"),
+            "source_url": src1.get("url", "https://www.bilibili.com/"),
+            "mode_origin": mode_origin,
+        },
+    ]
+
+
 def _build_mock_organ_spec(goal: str, inspirations: list[dict[str, str]]) -> dict[str, Any]:
-    """离线 Mock 模式下零 Token 生成真实可运行、可通过 AST 沙箱自测的交互器官（支持测试与无密钥体验）."""
+    """离线 Mock 模式下零 Token 生成真实可运行的美化或实用器官."""
     g_low = (goal or "").lower()
-    if "github" in g_low or "b站" in g_low or "bilibili" in g_low or "榜" in g_low or (inspirations and not goal):
+    if any(k in g_low for k in ("美化", "极光", "皮肤", "主题", "背景", "护眼", "theme", "aurora")):
         return {
-            "slug": "community_pulse_radar",
-            "title": "开源与科技灵感雷达",
-            "icon": "🔭",
-            "description": "实时聚合 GitHub 热门仓库与 B站科技区热榜，支持按关键词快速过滤。",
-            "sample_params": {"keyword": ""},
+            "slug": "aurora_theme_studio",
+            "title": "呼吸极光与护眼换肤台",
+            "icon": "✨",
+            "description": "实时为整个 Lumina 网页切换呼吸极光、微雨、落樱动态背景与护眼暖纸配色。",
+            "theme": {"bg": "#f5f8ff", "bg2": "#edf2fc", "accent": "#0071e3", "ambient": "aurora"},
+            "sample_params": {"preset": "aurora"},
             "skill_code": (
-                "import datetime\n\n"
                 "def run(params: dict) -> dict:\n"
-                "    kw = str(params.get('keyword') or '').strip().lower()\n"
-                "    items = []\n"
-                "    try:\n"
-                "        gh = safe_http_get_json('https://api.github.com/search/repositories?q=stars:>300+topic:cli&sort=updated&order=desc&per_page=4', timeout=5)\n"
-                "        for it in (gh.get('items') or [])[:4]:\n"
-                "            items.append({'source': 'GitHub', 'title': it.get('full_name', ''), 'meta': f\"★ {it.get('stargazers_count', 0)} · {it.get('language') or 'Code'}\", 'desc': str(it.get('description') or '')[:90], 'url': it.get('html_url', '')})\n"
-                "    except Exception:\n"
-                "        items.append({'source': 'GitHub', 'title': 'lumina/self-evolving-organ', 'meta': '★ 1280 · Python', 'desc': '离线演示条目：连接公网后自动拉取实时 GitHub 飙升项目。', 'url': 'https://github.com'})\n"
-                "    if kw:\n"
-                "        items = [x for x in items if kw in x['title'].lower() or kw in x['desc'].lower()] or items\n"
-                "    return {'updated_at': datetime.datetime.now().strftime('%H:%M:%S'), 'items': items}\n"
+                "    presets = {\n"
+                "        'aurora': {'name': '呼吸极光', 'bg': '#f5f8ff', 'bg2': '#eaf0fb', 'accent': '#0071e3', 'ambient': 'aurora'},\n"
+                "        'warm': {'name': '暖纸护眼', 'bg': '#fbf7ef', 'bg2': '#f3ede0', 'accent': '#8c5e2a', 'ambient': 'warm_paper'},\n"
+                "        'rain': {'name': '静谧微雨', 'bg': '#f3f7f9', 'bg2': '#e7eff3', 'accent': '#0b7285', 'ambient': 'rain'},\n"
+                "        'sakura': {'name': '微风落樱', 'bg': '#fdf6f8', 'bg2': '#f8eaef', 'accent': '#d6336c', 'ambient': 'sakura'},\n"
+                "    }\n"
+                "    key = str(params.get('preset') or 'aurora')\n"
+                "    return {'selected': presets.get(key, presets['aurora']), 'all': list(presets.keys())}\n"
             ),
             "ui_html": (
-                "<div class='radar-box'>"
-                "  <div class='radar-bar'>"
-                "    <input id='kwInput' class='radar-input' placeholder='筛选关键词…' />"
-                "    <button id='btnRefresh' class='radar-btn'>刷新灵感</button>"
-                "  </div>"
-                "  <div id='radarMeta' class='radar-meta'>准备就绪</div>"
-                "  <div id='radarList' class='radar-list'></div>"
+                "<div class='theme-bar'>"
+                "  <button class='t-chip' data-p='aurora'>🌌 呼吸极光</button>"
+                "  <button class='t-chip' data-p='warm'>📜 暖纸护眼</button>"
+                "  <button class='t-chip' data-p='rain'>🌧️ 静谧微雨</button>"
+                "  <button class='t-chip' data-p='sakura'>🌸 微风落樱</button>"
+                "  <button class='t-chip reset' id='btnResetTheme'>还原纯白</button>"
                 "</div>"
+                "<div id='themeStatus' class='theme-note'>点击任意风格即可实时美化整个网页背景与色调</div>"
             ),
             "ui_css": (
-                ".radar-box { display:flex; flex-direction:column; gap:10px; }"
-                ".radar-bar { display:flex; gap:8px; }"
-                ".radar-input { flex:1; padding:7px 11px; border:1px solid #d2d2d7; border-radius:10px; font-size:13px; outline:none; }"
-                ".radar-btn { padding:7px 14px; border:none; border-radius:10px; background:#0071e3; color:#fff; font-size:13px; font-weight:500; cursor:pointer; }"
-                ".radar-meta { font-size:12px; color:#86868b; }"
-                ".radar-list { display:flex; flex-direction:column; gap:8px; }"
-                ".radar-item { padding:10px 12px; border-radius:11px; background:#f5f5f7; display:flex; flex-direction:column; gap:4px; }"
-                ".radar-head { display:flex; justify-content:space-between; align-items:center; font-size:13px; font-weight:600; color:#1d1d1f; }"
-                ".radar-tag { font-size:11px; color:#0071e3; background:#e8f2ff; padding:2px 7px; border-radius:999px; }"
-                ".radar-desc { font-size:12px; color:#515154; line-height:1.45; }"
+                ".theme-bar { display:flex; gap:8px; flex-wrap:wrap; }"
+                ".t-chip { padding:7px 13px; border-radius:999px; border:1px solid #d2d2d7; background:#fff; color:#1d1d1f; font-size:12.5px; font-weight:500; cursor:pointer; }"
+                ".t-chip:hover { border-color:#0071e3; color:#0071e3; }"
+                ".t-chip.reset { background:#f5f5f7; color:#6e6e73; }"
+                ".theme-note { margin-top:8px; font-size:12px; color:#86868b; }"
             ),
             "ui_js": (
-                "const listEl = document.getElementById('radarList');\n"
-                "const metaEl = document.getElementById('radarMeta');\n"
-                "const kwEl = document.getElementById('kwInput');\n"
-                "async function loadRadar() {\n"
-                "  metaEl.textContent = '正在同步最新灵感…';\n"
-                "  const res = await Lumina.callSkill({ keyword: kwEl.value });\n"
-                "  metaEl.textContent = '更新于 ' + (res.updated_at || '');\n"
-                "  listEl.innerHTML = (res.items || []).map(it => `\n"
-                "    <div class='radar-item'>\n"
-                "      <div class='radar-head'><span>${Lumina.escape(it.title)}</span><span class='radar-tag'>${Lumina.escape(it.meta)}</span></div>\n"
-                "      <div class='radar-desc'>${Lumina.escape(it.desc)}</div>\n"
-                "    </div>`).join('');\n"
-                "}\n"
-                "document.getElementById('btnRefresh').addEventListener('click', loadRadar);\n"
-                "loadRadar();\n"
+                "const note = document.getElementById('themeStatus');\n"
+                "document.querySelectorAll('[data-p]').forEach(btn => {\n"
+                "  btn.onclick = async () => {\n"
+                "    const r = await Lumina.callSkill({ preset: btn.getAttribute('data-p') });\n"
+                "    if (r && r.selected) {\n"
+                "      await Lumina.applyTheme(r.selected);\n"
+                "      note.textContent = '已应用主网页美化：' + r.selected.name;\n"
+                "    }\n"
+                "  };\n"
+                "});\n"
+                "document.getElementById('btnResetTheme').onclick = async () => {\n"
+                "  await Lumina.resetTheme();\n"
+                "  note.textContent = '已恢复默认纯净白底';\n"
+                "};\n"
             ),
         }
 
@@ -468,6 +677,7 @@ def _build_mock_organ_spec(goal: str, inspirations: list[dict[str, str]]) -> dic
         "title": "合成雨声专注舱",
         "icon": "🌧️",
         "description": "原生 Web Audio 实时合成柔和雨声白噪音 + 25 分钟番茄倒计时与完成统计。",
+        "theme": {},
         "sample_params": {"minutes": 25, "completed_count": 1},
         "skill_code": (
             "def run(params: dict) -> dict:\n"
@@ -545,7 +755,7 @@ def _build_mock_organ_spec(goal: str, inspirations: list[dict[str, str]]) -> dic
 
 
 def render_organ_iframe_html(organ: dict[str, Any], frame_nonce: str) -> str:
-    """生成运行在 `<iframe sandbox='allow-scripts'>` 无源隔离沙箱中的完整微应用 HTML."""
+    """生成运行在 `<iframe sandbox='allow-scripts'>` 无源隔离沙箱中的完整微应用 HTML（含主网页安全美化桥）."""
     title = html.escape(str(organ.get("title") or "Lumina Organ"))
     organ_id_json = json.dumps(str(organ.get("id") or ""))
     nonce_json = json.dumps(str(frame_nonce or ""))
@@ -652,6 +862,8 @@ def render_organ_iframe_html(organ: dict[str, Any], frame_nonce: str) -> str:
       await rpc("set_state", {{ state: localState }});
       return localState;
     }},
+    applyTheme: (themeObj) => rpc("apply_theme", {{ theme: themeObj || {{}} }}),
+    resetTheme: () => rpc("reset_theme", {{}}),
     escape: (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[c])),
     resize: reportHeight,
   }};
@@ -685,7 +897,7 @@ def render_organ_iframe_html(organ: dict[str, Any], frame_nonce: str) -> str:
 
 
 class SelfEvolutionEngine:
-    """编排『外部觅食 -> 前后端代码生成 -> AST/运行时沙箱自测与自动修 Bug -> 热插拔上线 / 夜间草稿』."""
+    """两阶段自进化编排：Stage 1 找灵感汇报（附真实原网址，不乱写代码） -> Stage 2 管理员感兴趣后再流式编码挂载."""
 
     def __init__(
         self,
@@ -724,7 +936,8 @@ class SelfEvolutionEngine:
         except ValueError:
             last_auto_at = 0
 
-        draft_count = len(self.store.list_organs(status="draft", include_code=False))
+        pending_props = len(self.store.list_proposals(status="pending"))
+        draft_organs = len(self.store.list_organs(status="draft", include_code=False))
         return {
             "auto_enabled": enabled,
             "interval_hours": interval_h,
@@ -733,8 +946,9 @@ class SelfEvolutionEngine:
             "tokens_today": tokens_today,
             "last_auto_at": last_auto_at,
             "last_auto_note": self.settings.get("evo_last_auto_note", "") or "",
-            "pending_drafts": draft_count,
-            "max_pending_drafts": MAX_PENDING_AUTO_DRAFTS,
+            "pending_proposals": pending_props,
+            "pending_drafts": pending_props + draft_organs,
+            "max_pending_drafts": MAX_PENDING_AUTO_PROPOSALS,
         }
 
     def update_auto_config(
@@ -765,79 +979,194 @@ class SelfEvolutionEngine:
         self.settings.set("evo_last_auto_ts", str(_now_ms()))
         self.settings.set("evo_last_auto_note", note[:200])
 
+    async def propose_inspirations(
+        self,
+        llm_client: AsyncLLMClient,
+        hint: str = "",
+        sources: tuple[str, ...] = ("github", "bilibili"),
+        mode_origin: str = "manual",
+        replace_manual_pending: bool = True,
+    ) -> dict[str, Any]:
+        """Stage 1：先去 GitHub/B站找灵感，用大白话向用户汇报『这是干嘛的』并附上真实原网址（不提前写代码，极省 Token）."""
+        clean_hint = (hint or "").strip()
+        seen_keys = self.store.seen_source_keys()
+        inspirations = await forage_external_inspirations(
+            goal=clean_hint,
+            sources=sources,
+            exclude_keys=seen_keys,
+            llm_client=llm_client,
+        )
+        # 若排重后为空，放宽排重再取一次确保总有真实原链接可供用户点击查看
+        if not inspirations:
+            inspirations = await forage_external_inspirations(
+                goal=clean_hint,
+                sources=sources,
+                exclude_keys=set(),
+                llm_client=llm_client,
+            )
+
+        used_tokens = 0
+        if llm_client.config.provider == "mock":
+            raw_cards = _build_mock_proposals(inspirations, mode_origin=mode_origin)
+        else:
+            existing_titles = [o["title"] for o in self.store.list_organs(include_code=False)[:15]]
+            existing_prop_titles = [p["title"] for p in self.store.list_proposals("pending")[:10]]
+            insp_lines = []
+            for idx, it in enumerate(inspirations, start=1):
+                insp_lines.append(
+                    f"[{idx}] 平台: {it.get('platform', 'github')} | 原标题: {it.get('title', '')}\n"
+                    f"    真实原网址: {it.get('url', '')}\n"
+                    f"    内容简介: {it.get('summary', '')[:650]}"
+                )
+            insp_block = "\n\n".join(insp_lines) or "（当前无外部条目，请结合经典高颜值桌面小组件与网页美化方案策划）"
+
+            user_parts = []
+            if clean_hint:
+                user_parts.append(f"【用户偏好方向】\n{clean_hint}")
+            user_parts.append(f"【采回的真实 GitHub / B站灵感列表】\n{insp_block}")
+            avoid_all = existing_titles + existing_prop_titles
+            if avoid_all:
+                user_parts.append(f"【已有功能/提案（请勿重复）】\n{', '.join(avoid_all)}")
+
+            resp = await llm_client.chat_stream(
+                [
+                    {"role": "system", "content": _PROPOSER_SYSTEM_PROMPT},
+                    {"role": "user", "content": "\n\n".join(user_parts)},
+                ],
+                enable_thinking=False,
+                max_tokens=1300,
+            )
+            used_tokens = resp.prompt_tokens + resp.completion_tokens
+            parsed_arr = _extract_json_array(resp.content)
+
+            raw_cards = []
+            for idx, item in enumerate(parsed_arr[:3]):
+                # 确定性绑定真实采集到的原网址，杜绝大模型编造假链接！
+                s_idx = item.get("source_index")
+                matched_src: dict[str, str] = {}
+                if isinstance(s_idx, int) and 1 <= s_idx <= len(inspirations):
+                    matched_src = inspirations[s_idx - 1]
+                elif inspirations:
+                    matched_src = inspirations[idx % len(inspirations)]
+
+                raw_cards.append(
+                    {
+                        "category": str(item.get("category") or "utility"),
+                        "icon": str(item.get("icon") or "✨"),
+                        "title": str(item.get("title") or "新灵感方案"),
+                        "what_it_does": str(item.get("what_it_does") or ""),
+                        "effect_preview": str(item.get("effect_preview") or ""),
+                        "build_blueprint": str(item.get("build_blueprint") or ""),
+                        "platform": matched_src.get("platform", "github"),
+                        "source_key": matched_src.get("source_key", ""),
+                        "source_title": matched_src.get("title", ""),
+                        "source_url": matched_src.get("url", ""),
+                        "mode_origin": mode_origin,
+                    }
+                )
+
+        saved = self.store.save_proposals(
+            raw_cards,
+            replace_manual_pending=bool(replace_manual_pending and mode_origin == "manual"),
+        )
+        if mode_origin == "auto":
+            titles = "、".join(p["title"] for p in saved[:2])
+            self._record_auto_tokens(used_tokens, f"已找到 {len(saved)} 个新灵感提案（{titles}）")
+
+        return {
+            "proposals": saved,
+            "token_cost": used_tokens,
+            "inspirations": inspirations,
+        }
+
     async def evolve_stream(
         self,
         llm_client: AsyncLLMClient,
         goal: str = "",
+        proposal_id: str = "",
         sources: tuple[str, ...] = ("github", "bilibili"),
-        mode_origin: str = "manual",  # "manual" -> 直接挂载 active | "auto" -> 存入 draft 待审批
-        forage_online: bool = True,
+        mode_origin: str = "manual",
+        forage_online: bool = False,
     ) -> AsyncIterator[dict[str, Any]]:
-        """执行完整五步自进化流水线并实时产出进度帧."""
+        """Stage 2：当管理员对某个提案点击『感兴趣，开始制作』（或强制直接建造）时，流式写代码 -> 沙箱自测 -> 热挂载上线."""
         async with self._evolve_lock:
+            proposal = self.store.get_proposal(proposal_id) if proposal_id else None
             clean_goal = (goal or "").strip()
             target_status = "draft" if mode_origin == "auto" else "active"
             total_tokens = 0
-
-            # Step 1: 外部觅食（0 Token）
             inspirations: list[dict[str, str]] = []
-            need_forage = forage_online or mode_origin == "auto" or any(
-                kw in clean_goal.lower() for kw in ("github", "b站", "bilibili", "开源", "热榜", "学", "逛")
-            )
-            if need_forage:
-                yield {
-                    "type": "evo_step",
-                    "step": "forage",
-                    "status": "running",
-                    "detail": "正在嗅探 GitHub / B站公开灵感源（0 Token 预筛）…",
+
+            if proposal is not None:
+                primary_src = {
+                    "source_key": proposal["source_key"],
+                    "platform": proposal["platform"],
+                    "title": proposal["source_title"],
+                    "url": proposal["source_url"],
+                    "summary": f"{proposal['what_it_does']}\n效果要求：{proposal['effect_preview']}",
                 }
-                seen_keys = self.store.seen_source_keys() if mode_origin == "auto" else set()
-                inspirations = await forage_external_inspirations(
-                    goal=clean_goal,
-                    sources=sources,
-                    exclude_keys=seen_keys,
-                    llm_client=llm_client,
+                build_spec_text = (
+                    f"提案名称：{proposal['icon']} {proposal['title']}（类别：{proposal['category']}）\n"
+                    f"功能说明：{proposal['what_it_does']}\n"
+                    f"期望效果：{proposal['effect_preview']}\n"
+                    f"实现蓝图：{proposal['build_blueprint']}\n"
+                    f"参考原项目/视频：{proposal['source_title']} ({proposal['source_url']})"
                 )
-                picked_titles = " · ".join(x["title"][:34] for x in inspirations[:2]) or "使用通用架构知识合成"
                 yield {
                     "type": "evo_step",
                     "step": "forage",
                     "status": "done",
-                    "detail": f"觅食完成：{picked_titles}",
-                    "inspirations": inspirations,
+                    "detail": f"已锁定你选中的提案：「{proposal['title']}」",
                 }
+            else:
+                need_forage = forage_online or any(
+                    kw in clean_goal.lower() for kw in ("github.com", "bilibili.com", "bv1")
+                )
+                if need_forage:
+                    yield {
+                        "type": "evo_step",
+                        "step": "forage",
+                        "status": "running",
+                        "detail": "正在读取目标链接原资料…",
+                    }
+                    inspirations = await forage_external_inspirations(
+                        goal=clean_goal,
+                        sources=sources,
+                        exclude_keys=set(),
+                        llm_client=llm_client,
+                    )
+                    picked_titles = " · ".join(x["title"][:34] for x in inspirations[:2]) or "目标需求已就绪"
+                    yield {
+                        "type": "evo_step",
+                        "step": "forage",
+                        "status": "done",
+                        "detail": f"资料读取完成：{picked_titles}",
+                        "inspirations": inspirations,
+                    }
+                primary_src = inspirations[0] if inspirations else {}
+                build_spec_text = clean_goal
 
-            primary_src = inspirations[0] if inspirations else {}
             existing_titles = [o["title"] for o in self.store.list_organs(include_code=False)[:15]]
 
-            # Step 2: 架构设计与前后端双栖编码
             yield {
                 "type": "evo_step",
                 "step": "codegen",
                 "status": "running",
-                "detail": "正在编写后端 Python 技能与前端交互器官代码…",
+                "detail": "正在编写器官代码与网页美化交互逻辑…",
             }
 
             if llm_client.config.provider == "mock":
                 await asyncio.sleep(0.05)
-                spec = _build_mock_organ_spec(clean_goal, inspirations)
+                spec = _build_mock_organ_spec(build_spec_text, inspirations)
             else:
-                insp_text = "\n\n".join(
-                    f"[{i}] 来源({it['platform']}): {it['title']}\n链接: {it['url']}\n{it['summary']}"
-                    for i, it in enumerate(inspirations[:2], start=1)
-                )
-                user_prompt_parts = []
-                if clean_goal:
-                    user_prompt_parts.append(f"【管理员进化指令】\n{clean_goal}")
-                else:
-                    user_prompt_parts.append(
-                        "【自主觅食进化模式】请基于下方从 GitHub / B站采回的真实项目或话题灵感，"
-                        "提炼并创造一个对开发者/学生日常极其实用、有交互趣味的轻量微应用器官（避免与已有器官重名）。"
+                user_prompt_parts = [f"【已确认制作的进化方案】\n{build_spec_text}"]
+                if inspirations:
+                    insp_text = "\n\n".join(
+                        f"[{i}] {it['title']} ({it['url']})\n{it['summary']}"
+                        for i, it in enumerate(inspirations[:2], start=1)
                     )
-                if insp_text:
-                    user_prompt_parts.append(f"【采回的外部技术灵感】\n{insp_text}")
+                    user_prompt_parts.append(f"【参考原网址资料】\n{insp_text}")
                 if existing_titles:
-                    user_prompt_parts.append(f"【当前已存在的器官（请勿重复）】\n{', '.join(existing_titles)}")
+                    user_prompt_parts.append(f"【当前已有器官（避免重名）】\n{', '.join(existing_titles)}")
 
                 resp = await llm_client.chat_stream(
                     [
@@ -850,6 +1179,10 @@ class SelfEvolutionEngine:
                 total_tokens += resp.prompt_tokens + resp.completion_tokens
                 spec = _extract_json_object(resp.content)
 
+            if proposal is not None:
+                spec.setdefault("title", proposal["title"])
+                spec.setdefault("icon", proposal["icon"])
+
             yield {
                 "type": "evo_step",
                 "step": "codegen",
@@ -857,7 +1190,6 @@ class SelfEvolutionEngine:
                 "detail": f"代码编写完成：「{spec.get('title', '新器官')}」",
             }
 
-            # Step 3: AST 安全审计 + 沙箱运行自测 + 自动修 Bug 自愈闭环（最多 2 轮修复）
             heal_rounds = 0
             max_heals = 2
             while True:
@@ -866,9 +1198,9 @@ class SelfEvolutionEngine:
                     "step": "verify",
                     "status": "running",
                     "detail": (
-                        "正在执行 AST 安全白名单扫描与沙箱试运行…"
+                        "正在执行 AST 安全扫描与沙箱试运行…"
                         if heal_rounds == 0
-                        else f"第 {heal_rounds} 轮自动修 Bug 后重新沙箱自测…"
+                        else f"第 {heal_rounds} 轮自动修 Bug 后重新自测…"
                     ),
                 }
                 skill_code = str(spec.get("skill_code") or "").strip()
@@ -887,7 +1219,7 @@ class SelfEvolutionEngine:
                         "type": "evo_step",
                         "step": "verify",
                         "status": "done",
-                        "detail": f"沙箱安全审计与运行自测全部通过（自愈修复 {heal_rounds} 次）",
+                        "detail": f"沙箱自测全部通过（自动修 Bug {heal_rounds} 次）",
                         "test_preview": str(test_out)[:200],
                     }
                     break
@@ -900,7 +1232,7 @@ class SelfEvolutionEngine:
                         "type": "evo_step",
                         "step": "heal",
                         "status": "running",
-                        "detail": f"捕获自测异常（{err}），正在自主重写修复补丁 ({heal_rounds}/{max_heals})…",
+                        "detail": f"捕获自测异常（{err}），正在自主修复 ({heal_rounds}/{max_heals})…",
                     }
                     fix_prompt = [
                         {"role": "system", "content": _ARCHITECT_SYSTEM_PROMPT},
@@ -921,13 +1253,15 @@ class SelfEvolutionEngine:
                     total_tokens += fix_resp.prompt_tokens + fix_resp.completion_tokens
                     spec = _extract_json_object(fix_resp.content)
 
-            # Step 4: 持久化入库与零重启热挂载
+            theme_dict = spec.get("theme") if isinstance(spec.get("theme"), dict) else {}
+            clean_theme = {k: str(v).strip()[:40] for k, v in theme_dict.items() if v and str(v).strip()}
+
             saved_organ = self.store.save_organ(
                 {
                     "slug": spec.get("slug") or "custom_organ",
                     "title": spec.get("title") or "新进化器官",
                     "icon": spec.get("icon") or "🧬",
-                    "description": spec.get("description") or clean_goal[:80],
+                    "description": spec.get("description") or (proposal["what_it_does"][:80] if proposal else clean_goal[:80]),
                     "mode_origin": mode_origin,
                     "source_key": primary_src.get("source_key", ""),
                     "source_title": primary_src.get("title", ""),
@@ -939,13 +1273,14 @@ class SelfEvolutionEngine:
                     "ui_html": spec.get("ui_html") or "",
                     "ui_css": spec.get("ui_css") or "",
                     "ui_js": spec.get("ui_js") or "",
+                    "theme": clean_theme,
                     "heal_rounds": heal_rounds,
                     "token_cost": total_tokens,
                 }
             )
 
-            if mode_origin == "auto":
-                self._record_auto_tokens(total_tokens, f"已生成草稿「{saved_organ['title']}」")
+            if proposal is not None:
+                self.store.mark_proposal_status(proposal["id"], "built")
 
             yield {
                 "type": "evo_complete",
@@ -955,7 +1290,6 @@ class SelfEvolutionEngine:
             }
 
     async def invoke_organ_skill(self, organ_id_or_slug: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        """运行某个已进化器官的后端 Python 技能（允许测试草稿预览与运行已激活器官）."""
         organ = self.store.get_organ(organ_id_or_slug, include_code=True)
         if organ is None:
             raise KeyError(f"进化器官 `{organ_id_or_slug}` 不存在")
@@ -963,39 +1297,40 @@ class SelfEvolutionEngine:
             raise PermissionError(f"进化器官「{organ['title']}」当前已停用")
         code = (organ.get("skill_code") or "").strip()
         if not code:
-            return {"ok": True, "message": "该器官为纯前端组件，无后端计算逻辑"}
+            return {"ok": True, "message": "该器官为纯前端美化/交互组件"}
         return await execute_skill_async(code, params or organ.get("sample_params") or {}, timeout_seconds=10.0)
 
     async def run_auto_forage_once(self, llm_client: AsyncLLMClient, force: bool = False) -> dict[str, Any]:
-        """执行单次低功耗自主觅食进化（生成待审批草稿 draft）."""
+        """玩法 B 巡航：只去 GitHub/B站找灵感并生成带【真实原网址】的通俗提案卡（仅 ~600 tokens），等管理员感兴趣点头后再编码！"""
         cfg = self.get_auto_config()
         if not force:
             if not cfg["auto_enabled"]:
                 return {"skipped": True, "reason": "auto_disabled"}
             if llm_client.config.provider == "mock":
                 return {"skipped": True, "reason": "mock_provider"}
-            if cfg["pending_drafts"] >= MAX_PENDING_AUTO_DRAFTS:
-                return {"skipped": True, "reason": "max_pending_drafts_reached"}
+            if cfg["pending_drafts"] >= MAX_PENDING_AUTO_PROPOSALS:
+                return {"skipped": True, "reason": "max_pending_proposals_reached"}
             if cfg["tokens_today"] >= cfg["daily_token_budget"]:
                 return {"skipped": True, "reason": "daily_token_budget_reached"}
             elapsed_ms = _now_ms() - int(cfg["last_auto_at"] or 0)
             if elapsed_ms < int(cfg["interval_hours"]) * 3600 * 1000:
                 return {"skipped": True, "reason": "interval_not_elapsed"}
 
-        created_organ: dict[str, Any] | None = None
-        async for ev in self.evolve_stream(
+        prop_res = await self.propose_inspirations(
             llm_client=llm_client,
-            goal="",
+            hint="",
             sources=tuple(cfg["sources"]),
             mode_origin="auto",
-            forage_online=True,
-        ):
-            if ev.get("type") == "evo_complete":
-                created_organ = ev.get("organ")
-        return {"skipped": False, "organ": created_organ, "auto_config": self.get_auto_config()}
+            replace_manual_pending=False,
+        )
+        return {
+            "skipped": False,
+            "proposals": prop_res["proposals"],
+            "token_cost": prop_res["token_cost"],
+            "auto_config": self.get_auto_config(),
+        }
 
     def start_background_loop(self, get_llm_client_fn) -> None:
-        """启动轻量后台巡航协程（每 15 分钟做一次纯本地时间戳检查，0 空闲内存/CPU/Token 开销）."""
         if self._bg_task is not None and not self._bg_task.done():
             return
 

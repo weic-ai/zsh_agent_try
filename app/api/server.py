@@ -151,10 +151,18 @@ class GuestTokenUpdateRequest(BaseModel):
     guest_token: str = Field(default="", max_length=256)
 
 
-class EvolutionCreateRequest(BaseModel):
-    goal: str = Field(default="", max_length=1200, description="进化需求描述、GitHub 链接或 B站链接")
+class EvolutionProposeRequest(BaseModel):
+    hint: str = Field(default="", max_length=600, description="想找哪方面的灵感（留空自动推荐网页美化+日常实用组合）")
     sources: list[str] = Field(default_factory=lambda: ["github", "bilibili"], max_length=4)
-    forage_online: bool = Field(default=True, description="是否先从 GitHub / B站采集最新灵感")
+    mode_origin: str = Field(default="manual", pattern="^(manual|auto)$")
+    replace_pending: bool = Field(default=True)
+
+
+class EvolutionCreateRequest(BaseModel):
+    goal: str = Field(default="", max_length=1200, description="直接进化需求描述")
+    proposal_id: str = Field(default="", max_length=80, description="管理员确认感兴趣的提案 ID")
+    sources: list[str] = Field(default_factory=lambda: ["github", "bilibili"], max_length=4)
+    forage_online: bool = Field(default=False, description="是否额外联网采集")
     mode_origin: str = Field(default="manual", pattern="^(manual|auto)$")
 
 
@@ -169,6 +177,10 @@ class EvolutionSkillInvokeRequest(BaseModel):
 
 class EvolutionStateSaveRequest(BaseModel):
     state: dict[str, Any] = Field(default_factory=dict)
+
+
+class EvolutionThemeSaveRequest(BaseModel):
+    theme: dict[str, Any] = Field(default_factory=dict)
 
 
 class EvolutionAutoConfigRequest(BaseModel):
@@ -995,8 +1007,10 @@ async def get_status(request: Request) -> dict:
     img_chunks = [c for c in runtime.retriever.chunks if c.modality == "image"]
     evo_eng = _evolution_engine()
     all_organs = await asyncio.to_thread(evo_eng.store.list_organs, None, False)
+    pending_proposals = await asyncio.to_thread(evo_eng.store.list_proposals, "pending")
     active_organs = [o for o in all_organs if o["status"] == "active"]
     draft_organs = [o for o in all_organs if o["status"] == "draft"]
+    active_theme = next((o["theme"] for o in active_organs if o.get("has_theme") and o.get("theme")), {})
     return {
         "role": "admin",
         "provider": cfg.provider,
@@ -1011,8 +1025,9 @@ async def get_status(request: Request) -> dict:
         "text_chunk_count": len(text_chunks),
         "image_chunk_count": len(img_chunks),
         "evolved_active_count": len(active_organs),
-        "evolved_draft_count": len(draft_organs),
+        "evolved_draft_count": len(pending_proposals) + len(draft_organs),
         "pinned_organs": [o for o in active_organs if o.get("pinned")][:10],
+        "active_theme": active_theme,
         "folders": runtime.all_folders(),
         "knowledge_items_truncated": len(runtime.retriever.chunks) > 50,
         "knowledge_items": [
@@ -2072,38 +2087,35 @@ async def stream_agent(req: AgentStreamRequest, request: Request) -> StreamingRe
                 yield f"data: {json.dumps({'type': 'error', 'message': '请输入消息或添加附件后再发送'}, ensure_ascii=False)}\n\n"
                 return
 
-            # 管理员在对话输入框以 /evolve 或 /进化 开头时，直接在对话流中触发五步自进化造器官流水线
+            # 管理员在对话输入框以 /evolve 或 /进化 开头时：先去 GitHub/B站找灵感汇报“这是干嘛的”并给原网址，不自作主张写代码
             if not is_guest and (raw_q.lower().startswith("/evolve") or raw_q.startswith("/进化")):
-                evo_goal = re.sub(r"^(?:/evolve|/进化)\s*", "", raw_q, flags=re.IGNORECASE).strip()
-                yield f"data: {json.dumps({'type': 'route_decision', 'route': 'chat', 'reason': '🧬 自进化引擎：外部觅食 -> 自写前后端代码 -> 沙箱自测热挂载'}, ensure_ascii=False)}\n\n"
-                evo_lines: list[str] = ["### 🧬 自进化流水线实时记录\n"]
-                created_org: dict[str, Any] | None = None
-                used_toks = 0
-                async for ev_item in _evolution_engine().evolve_stream(
+                evo_hint = re.sub(r"^(?:/evolve|/进化)\s*", "", raw_q, flags=re.IGNORECASE).strip()
+                yield f"data: {json.dumps({'type': 'route_decision', 'route': 'chat', 'reason': '🧬 灵感觅食：先汇报用途与真实原网址 -> 你感兴趣再制作'}, ensure_ascii=False)}\n\n"
+                prop_out = await _evolution_engine().propose_inspirations(
                     llm_client=runtime.llm_client,
-                    goal=evo_goal,
+                    hint=evo_hint,
                     sources=("github", "bilibili"),
                     mode_origin="manual",
-                    forage_online=True,
-                ):
-                    if ev_item.get("type") == "evo_step":
-                        line_piece = f"- **{ev_item.get('step', '').upper()}**：{ev_item.get('detail', '')}\n"
-                        evo_lines.append(line_piece)
-                        yield f"data: {json.dumps({'type': 'token_delta', 'delta': line_piece}, ensure_ascii=False)}\n\n"
-                    elif ev_item.get("type") == "evo_complete":
-                        created_org = ev_item.get("organ")
-                        used_toks = int(ev_item.get("token_cost") or 0)
-                        if created_org:
-                            summary_md = (
-                                f"\n✅ **新器官已热挂载上线**：{created_org['icon']} **{created_org['title']}**（`{created_org['slug']}`）\n"
-                                f"- 功能：{created_org['description']}\n"
-                                f"- 本次进化消耗：`{used_toks}` tokens · 自愈修复：`{created_org['heal_rounds']}` 轮\n"
-                            )
-                            evo_lines.append(summary_md)
-                            yield f"data: {json.dumps({'type': 'token_delta', 'delta': summary_md}, ensure_ascii=False)}\n\n"
-                            yield f"data: {json.dumps({'type': 'organ_evolved', 'organ': {k: v for k, v in created_org.items() if k not in ('skill_code', 'ui_html', 'ui_css', 'ui_js')}}, ensure_ascii=False)}\n\n"
-                full_md = "".join(evo_lines)
-                yield f"data: {json.dumps({'type': 'chat_reply', 'route': 'chat', 'route_reason': '自进化完成', 'reply_markdown': full_md, 'reasoning_content': '', 'reasoning_ms': 0, 'used_tools': [{'name': 'self_evolution_engine', 'arguments': evo_goal, 'output': ''}], 'trace': tracer.summary()}, ensure_ascii=False)}\n\n"
+                    replace_manual_pending=True,
+                )
+                props = prop_out.get("proposals") or []
+                cat_labels = {"aesthetic": "✨ 网页美化", "utility": "🛠️ 日常实用", "interactive": "⚡ 创意交互"}
+                lines_md = ["### 🧬 为你从 GitHub / B站挑了这几个进化灵感（先看看感不感兴趣）：\n"]
+                for idx_p, p in enumerate(props, start=1):
+                    c_tag = cat_labels.get(p.get("category", ""), "✨ 灵感")
+                    lines_md.append(f"#### {idx_p}. {p['icon']} {p['title']}（{c_tag}）\n")
+                    lines_md.append(f"- **这是干什么的**：{p['what_it_does']}\n")
+                    if p.get("effect_preview"):
+                        lines_md.append(f"- **装上后的效果**：{p['effect_preview']}\n")
+                    if p.get("source_url"):
+                        s_name = p.get("source_title") or p["source_url"]
+                        lines_md.append(f"- **🔗 原灵感网址（点击自己看看）**：[{s_name}]({p['source_url']})\n")
+                    lines_md.append("\n")
+                lines_md.append("> 已同步放入左侧 **「进化舱 → 发现灵感」**，看中哪一个点一下 **「感兴趣，开始制作」** 我再动手写代码装上去！")
+                full_md = "".join(lines_md)
+                yield f"data: {json.dumps({'type': 'token_delta', 'delta': full_md}, ensure_ascii=False)}\n\n"
+                yield f"data: {json.dumps({'type': 'proposals_ready', 'proposals': props}, ensure_ascii=False)}\n\n"
+                yield f"data: {json.dumps({'type': 'chat_reply', 'route': 'chat', 'route_reason': '灵感提案已就绪', 'reply_markdown': full_md, 'reasoning_content': '', 'reasoning_ms': 0, 'used_tools': [{'name': 'propose_inspirations', 'arguments': evo_hint, 'output': ''}], 'trace': tracer.summary()}, ensure_ascii=False)}\n\n"
                 return
 
             if image_uris:
@@ -2293,12 +2305,48 @@ async def evolution_overview(request: Request) -> dict:
     await runtime.ensure_ready()
     eng = _evolution_engine()
     organs = await asyncio.to_thread(eng.store.list_organs, None, False)
+    proposals = await asyncio.to_thread(eng.store.list_proposals, "pending")
     auto_cfg = await asyncio.to_thread(eng.get_auto_config)
     return {
         "ok": True,
         "organs": organs,
+        "proposals": proposals,
         "auto_config": auto_cfg,
     }
+
+
+@app.post("/api/evolution/propose")
+async def evolution_propose(req: EvolutionProposeRequest, request: Request) -> dict:
+    """Stage 1：去 GitHub / B站采集灵感，返回带真实原网址与通俗说明的提案卡片（未确认前绝不写代码）."""
+    _require_admin(request)
+    await runtime.ensure_ready()
+    valid_sources = tuple(s for s in req.sources if s in ("github", "bilibili")) or ("github", "bilibili")
+    try:
+        out = await _evolution_engine().propose_inspirations(
+            llm_client=runtime.llm_client,
+            hint=req.hint,
+            sources=valid_sources,
+            mode_origin=req.mode_origin,
+            replace_manual_pending=req.replace_pending,
+        )
+    except Exception as exc:
+        logger.exception("evolution propose failed")
+        raise HTTPException(status_code=500, detail=f"采集灵感提案失败: {exc}") from exc
+    return {
+        "ok": True,
+        "proposals": out["proposals"],
+        "token_cost": out["token_cost"],
+        "auto_config": await asyncio.to_thread(_evolution_engine().get_auto_config),
+    }
+
+
+@app.delete("/api/evolution/proposals/{proposal_id}")
+async def evolution_dismiss_proposal(proposal_id: str, request: Request) -> dict:
+    _require_admin(request)
+    removed = await asyncio.to_thread(_evolution_engine().store.mark_proposal_status, proposal_id, "dismissed")
+    if not removed:
+        raise HTTPException(status_code=404, detail="该提案不存在或已移除")
+    return {"ok": True}
 
 
 @app.get("/api/evolution/organs/{organ_id}")
@@ -2312,6 +2360,7 @@ async def evolution_get_organ(organ_id: str, request: Request) -> dict:
 
 @app.post("/api/evolution/evolve/stream")
 async def evolution_create_stream(req: EvolutionCreateRequest, request: Request) -> StreamingResponse:
+    """Stage 2：对管理员确认感兴趣的 proposal_id（或明确自定义需求）流式编码、沙箱自测并热挂载."""
     _require_admin(request)
     await runtime.ensure_ready()
     eng = _evolution_engine()
@@ -2322,6 +2371,7 @@ async def evolution_create_stream(req: EvolutionCreateRequest, request: Request)
             async for ev in eng.evolve_stream(
                 llm_client=runtime.llm_client,
                 goal=req.goal,
+                proposal_id=req.proposal_id,
                 sources=valid_sources,
                 mode_origin=req.mode_origin,
                 forage_online=req.forage_online,
@@ -2365,17 +2415,19 @@ async def evolution_update_auto_config(req: EvolutionAutoConfigRequest, request:
 
 @app.post("/api/evolution/auto/run-now")
 async def evolution_auto_run_now(request: Request) -> dict:
-    """管理员手动触发一次自主觅食进化（以草稿形式存入待审批列表）."""
+    """手动触发一次自主觅食：仅生成带真实原网址的灵感提案卡供管理员挑选."""
     _require_admin(request)
     await runtime.ensure_ready()
     try:
         res = await _evolution_engine().run_auto_forage_once(runtime.llm_client, force=True)
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"自主觅食进化异常: {exc}") from exc
-    organ = res.get("organ")
-    if isinstance(organ, dict):
-        organ = {k: v for k, v in organ.items() if k not in ("skill_code", "ui_html", "ui_css", "ui_js")}
-    return {"ok": True, "organ": organ, "auto_config": res.get("auto_config")}
+        raise HTTPException(status_code=500, detail=f"自主觅食异常: {exc}") from exc
+    return {
+        "ok": True,
+        "proposals": res.get("proposals") or [],
+        "token_cost": res.get("token_cost") or 0,
+        "auto_config": res.get("auto_config"),
+    }
 
 
 @app.patch("/api/evolution/organs/{organ_id}")
@@ -2420,6 +2472,18 @@ async def evolution_save_widget_state(organ_id: str, req: EvolutionStateSaveRequ
     _require_admin(request)
     try:
         ok = await asyncio.to_thread(_evolution_engine().store.update_widget_state, organ_id, req.state)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not ok:
+        raise HTTPException(status_code=404, detail="该进化器官不存在")
+    return {"ok": True}
+
+
+@app.put("/api/evolution/organs/{organ_id}/theme")
+async def evolution_save_organ_theme(organ_id: str, req: EvolutionThemeSaveRequest, request: Request) -> dict:
+    _require_admin(request)
+    try:
+        ok = await asyncio.to_thread(_evolution_engine().store.update_theme, organ_id, req.theme)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not ok:

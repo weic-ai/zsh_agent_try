@@ -18,8 +18,10 @@ let cloudSyncReady = false;
 let adminLocalRestored = false;
 let pinnedOrgansCache = [];
 let allOrgansCache = [];
+let pendingProposalsCache = [];
 let activeStageOrganId = null;
 let activeStageNonce = "";
+let ambientAnimId = 0;
 
 function isGuestRole() {
   return currentUserRole === "guest";
@@ -1341,6 +1343,7 @@ function applyRoleUI(role) {
   if (isGuest && elSessionSearchWrap) elSessionSearchWrap.classList.add("hidden");
 
   if (isGuest) {
+    resetLuminaTheme();
     sessionsCache = [];
     renderSessionList();
   } else if (!adminLocalRestored) {
@@ -1386,6 +1389,11 @@ async function refreshStatus() {
       pinnedOrgansCache = Array.isArray(data.pinned_organs) ? data.pinned_organs : [];
       syncEvoDraftBadges(Number(data.evolved_draft_count || 0));
       renderOrganDockBar();
+      if (data.active_theme && Object.keys(data.active_theme).length) {
+        applyLuminaTheme(data.active_theme);
+      } else {
+        resetLuminaTheme();
+      }
     }
     if (!isGuestRole() && !cloudSyncReady) {
       cloudSyncReady = true;
@@ -2115,6 +2123,11 @@ function handleStreamEvent(ev, streamState) {
       renderEvidences(ev.text_evidences || [], ev.image_evidences || []);
     }
     finalizeAssistantReply(streamState, finalMd, finalReason, finalReasonMs);
+  } else if (ev.type === "proposals_ready") {
+    if (!isGuestRole() && Array.isArray(ev.proposals)) {
+      pendingProposalsCache = ev.proposals;
+      syncEvoDraftBadges(ev.proposals.length);
+    }
   } else if (ev.type === "organ_evolved") {
     if (ev.organ && !isGuestRole()) {
       refreshStatus();
@@ -3457,8 +3470,139 @@ renderSessionList();
 refreshStatus();
 
 // ============================================================================
-// 自进化引擎前端控制器 (Mode A 一句话造器官 + Mode B 夜间低功耗草稿审批 + Iframe 安全通信桥)
+// 自进化引擎前端控制器：两阶段提案（带真实原网址，感兴趣再制作）+ 主网页动态美化画布 + Iframe 沙箱通信桥
 // ============================================================================
+
+const SAFE_HEX_RE = /^#[0-9a-fA-F]{3,8}$/;
+
+function stopAmbientCanvas() {
+  if (ambientAnimId) {
+    cancelAnimationFrame(ambientAnimId);
+    ambientAnimId = 0;
+  }
+  const cvs = document.getElementById("luminaAmbientCanvas");
+  if (cvs) {
+    const ctx = cvs.getContext && cvs.getContext("2d");
+    if (ctx) ctx.clearRect(0, 0, cvs.width || 0, cvs.height || 0);
+    cvs.classList.add("hidden");
+  }
+  document.body.classList.remove("has-evolved-ambient");
+}
+
+function startAmbientCanvas(kind) {
+  stopAmbientCanvas();
+  if (!kind || kind === "none" || kind === "warm_paper") return;
+  const cvs = document.getElementById("luminaAmbientCanvas");
+  if (!cvs || !cvs.getContext) return;
+  const ctx = cvs.getContext("2d");
+  if (!ctx) return;
+
+  cvs.classList.remove("hidden");
+  document.body.classList.add("has-evolved-ambient");
+
+  const resize = () => {
+    cvs.width = window.innerWidth || 1280;
+    cvs.height = window.innerHeight || 800;
+  };
+  resize();
+
+  const items = Array.from({ length: kind === "rain" ? 55 : 28 }, (_, idx) => ({
+    x: Math.random() * (cvs.width || 1280),
+    y: Math.random() * (cvs.height || 800),
+    r: 1.8 + (idx % 5) * 1.1,
+    vx: (Math.random() - 0.5) * 0.45,
+    vy: kind === "rain" ? 4.2 + Math.random() * 2.8 : 0.35 + Math.random() * 0.55,
+    phase: Math.random() * Math.PI * 2,
+  }));
+
+  let t = 0;
+  function tick() {
+    t += 0.012;
+    const w = cvs.width || 1280;
+    const h = cvs.height || 800;
+    ctx.clearRect(0, 0, w, h);
+
+    if (kind === "aurora") {
+      const blobs = [
+        { x: w * (0.28 + Math.sin(t) * 0.12), y: h * (0.26 + Math.cos(t * 0.8) * 0.08), r: Math.max(w, h) * 0.38, c: "rgba(0, 113, 227, 0.11)" },
+        { x: w * (0.72 + Math.cos(t * 0.7) * 0.12), y: h * (0.34 + Math.sin(t * 0.9) * 0.1), r: Math.max(w, h) * 0.36, c: "rgba(130, 87, 229, 0.09)" },
+        { x: w * (0.5 + Math.sin(t * 0.6) * 0.15), y: h * (0.74 + Math.cos(t * 0.5) * 0.08), r: Math.max(w, h) * 0.34, c: "rgba(32, 201, 151, 0.08)" },
+      ];
+      for (const b of blobs) {
+        const g = ctx.createRadialGradient(b.x, b.y, 10, b.x, b.y, b.r);
+        g.addColorStop(0, b.c);
+        g.addColorStop(1, "rgba(255,255,255,0)");
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, w, h);
+      }
+    } else if (kind === "rain") {
+      ctx.strokeStyle = "rgba(11, 114, 133, 0.18)";
+      ctx.lineWidth = 1.1;
+      for (const p of items) {
+        ctx.beginPath();
+        ctx.moveTo(p.x, p.y);
+        ctx.lineTo(p.x - 1.5, p.y + 13);
+        ctx.stroke();
+        p.y += p.vy;
+        p.x -= 0.2;
+        if (p.y > h) { p.y = -15; p.x = Math.random() * w; }
+      }
+    } else {
+      const color = kind === "sakura"
+        ? "rgba(230, 95, 145, 0.22)"
+        : kind === "snow"
+        ? "rgba(120, 155, 205, 0.26)"
+        : "rgba(0, 113, 227, 0.16)";
+      ctx.fillStyle = color;
+      for (const p of items) {
+        ctx.beginPath();
+        ctx.arc(p.x + Math.sin(t + p.phase) * 12, p.y, p.r, 0, Math.PI * 2);
+        ctx.fill();
+        p.y += p.vy;
+        p.x += p.vx;
+        if (p.y > h + 10) { p.y = -10; p.x = Math.random() * w; }
+      }
+    }
+    ambientAnimId = requestAnimationFrame(tick);
+  }
+  ambientAnimId = requestAnimationFrame(tick);
+}
+
+function applyLuminaTheme(theme) {
+  if (!theme || typeof theme !== "object" || isGuestRole()) return;
+  const rootStyle = document.documentElement && document.documentElement.style;
+  if (rootStyle) {
+    if (theme.bg && SAFE_HEX_RE.test(String(theme.bg))) {
+      rootStyle.setProperty("--bg", String(theme.bg));
+    }
+    if (theme.bg2 && SAFE_HEX_RE.test(String(theme.bg2))) {
+      rootStyle.setProperty("--bg-2", String(theme.bg2));
+    }
+    if (theme.accent && SAFE_HEX_RE.test(String(theme.accent))) {
+      rootStyle.setProperty("--accent-fill", String(theme.accent));
+    }
+  }
+  if (theme.ambient) {
+    if (theme.ambient === "warm_paper" && rootStyle && !theme.bg) {
+      rootStyle.setProperty("--bg", "#fbf7ef");
+      rootStyle.setProperty("--bg-2", "#f3ede0");
+    }
+    startAmbientCanvas(String(theme.ambient));
+    if (theme.ambient !== "none") {
+      document.body.classList.add("has-evolved-ambient");
+    }
+  }
+}
+
+function resetLuminaTheme() {
+  const rootStyle = document.documentElement && document.documentElement.style;
+  if (rootStyle && rootStyle.removeProperty) {
+    rootStyle.removeProperty("--bg");
+    rootStyle.removeProperty("--bg-2");
+    rootStyle.removeProperty("--accent-fill");
+  }
+  stopAmbientCanvas();
+}
 
 function syncEvoDraftBadges(draftCount) {
   const n = Math.max(0, Number(draftCount || 0));
@@ -3486,11 +3630,14 @@ function renderOrganDockBar() {
       return `<button class="organ-pill${active}" type="button" data-open-organ="${escapeHtml(o.id)}" title="${escapeHtml(o.description || o.title)}"><span>${escapeHtml(o.icon || "🧬")}</span><span>${escapeHtml(o.title)}</span></button>`;
     })
     .join("");
-  bar.innerHTML = `${pillsHtml}<button class="organ-pill is-add" type="button" data-open-evo-modal="1" title="打开进化舱">＋ 进化</button>`;
+  bar.innerHTML = `${pillsHtml}<button class="organ-pill is-add" type="button" data-open-evo-modal="1" title="打开进化舱">＋ 灵感</button>`;
 }
 
 function openOrganInStage(organ) {
   if (!organ || !organ.id || isGuestRole()) return;
+  if (organ.theme && Object.keys(organ.theme).length) {
+    applyLuminaTheme(organ.theme);
+  }
   const stage = document.getElementById("organStagePanel");
   const frame = document.getElementById("activeOrganFrame");
   const titleEl = document.getElementById("organStageTitle");
@@ -3504,6 +3651,7 @@ function openOrganInStage(organ) {
     const u = String(organ.source_url || "").trim();
     if (/^https?:\/\//i.test(u)) {
       srcLink.href = u;
+      srcLink.textContent = "查看原灵感网址 ↗";
       srcLink.classList.remove("hidden");
     } else {
       srcLink.classList.add("hidden");
@@ -3571,6 +3719,23 @@ window.addEventListener("message", async (ev) => {
       const json = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(json.detail || `HTTP ${res.status}`);
       reply({ ok: true });
+    } else if (d.method === "apply_theme") {
+      const themeObj = (d.payload && d.payload.theme) || {};
+      applyLuminaTheme(themeObj);
+      await apiFetch(`/api/evolution/organs/${encodeURIComponent(d.organId)}/theme`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ theme: themeObj }),
+      });
+      reply({ ok: true });
+    } else if (d.method === "reset_theme") {
+      resetLuminaTheme();
+      await apiFetch(`/api/evolution/organs/${encodeURIComponent(d.organId)}/theme`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ theme: {} }),
+      });
+      reply({ ok: true });
     } else {
       reply(null, "未知的器官 RPC 方法");
     }
@@ -3581,7 +3746,7 @@ window.addEventListener("message", async (ev) => {
 
 function switchEvoTab(tabName) {
   const panes = {
-    create: document.getElementById("evoPaneCreate"),
+    discover: document.getElementById("evoPaneDiscover"),
     library: document.getElementById("evoPaneLibrary"),
     auto: document.getElementById("evoPaneAuto"),
   };
@@ -3600,13 +3765,59 @@ async function loadEvolutionOverview() {
     if (!res.ok) return;
     const data = await res.json();
     allOrgansCache = Array.isArray(data.organs) ? data.organs : [];
+    pendingProposalsCache = Array.isArray(data.proposals) ? data.proposals : [];
     pinnedOrgansCache = allOrgansCache.filter((o) => o.status === "active" && o.pinned);
-    const draftCount = allOrgansCache.filter((o) => o.status === "draft").length;
+    const draftCount = pendingProposalsCache.length + allOrgansCache.filter((o) => o.status === "draft").length;
     syncEvoDraftBadges(draftCount);
     renderOrganDockBar();
+    renderProposalCards();
     renderEvoLibraryList();
     applyAutoConfigToForm(data.auto_config || {});
   } catch (_) {}
+}
+
+function renderProposalCards() {
+  const box = document.getElementById("evoProposalList");
+  if (!box) return;
+  if (!pendingProposalsCache.length) {
+    box.innerHTML = `<div class="empty-small">点击上方「找新灵感」，我会先去 GitHub 和 B站挑出 3 个美化或实用方案（附原网址），你感兴趣再决定做不做。</div>`;
+    return;
+  }
+  const catNames = {
+    aesthetic: { text: "✨ 网页美化", cls: "cat-aesthetic" },
+    utility: { text: "🛠️ 日常实用", cls: "cat-utility" },
+    interactive: { text: "⚡ 趣味交互", cls: "cat-interactive" },
+  };
+  box.innerHTML = pendingProposalsCache
+    .map((p) => {
+      const catInfo = catNames[p.category] || catNames.utility;
+      const platLabel = p.platform === "bilibili" ? "B站" : "GitHub";
+      const hasUrl = p.source_url && /^https?:\/\//i.test(p.source_url);
+      const urlBar = hasUrl
+        ? `
+          <div class="evo-prop-url-box">
+            <span class="evo-prop-url-label" title="${escapeHtml(p.source_url)}">🔗 ${escapeHtml(platLabel)} 原灵感：${escapeHtml(p.source_title || p.source_url)}</span>
+            <a class="evo-prop-url-link" href="${escapeHtml(p.source_url)}" target="_blank" rel="noopener noreferrer">打开原网址看看 ↗</a>
+          </div>
+        `
+        : "";
+      return `
+        <div class="evo-prop-card" data-prop-card="${escapeHtml(p.id)}">
+          <div class="evo-prop-head">
+            <span class="evo-prop-title">${escapeHtml(p.icon || "✨")} ${escapeHtml(p.title)}</span>
+            <span class="evo-cat-badge ${catInfo.cls}">${catInfo.text}</span>
+          </div>
+          <div class="evo-prop-what"><strong>这是干什么的：</strong>${escapeHtml(p.what_it_does || "")}</div>
+          ${p.effect_preview ? `<div class="evo-prop-effect"><strong>装上后效果：</strong>${escapeHtml(p.effect_preview)}</div>` : ""}
+          ${urlBar}
+          <div class="evo-prop-actions">
+            <button class="btn btn-ghost btn-xs" type="button" data-prop-act="dismiss" data-id="${escapeHtml(p.id)}">不感兴趣</button>
+            <button class="btn btn-primary btn-xs" type="button" data-prop-act="build" data-id="${escapeHtml(p.id)}">感兴趣，开始制作</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
 }
 
 function applyAutoConfigToForm(cfg) {
@@ -3628,7 +3839,7 @@ function applyAutoConfigToForm(cfg) {
     const cap = Number(cfg.daily_token_budget || 12000);
     const drafts = Number(cfg.pending_drafts || 0);
     const note = cfg.last_auto_note ? ` · ${cfg.last_auto_note}` : "";
-    st.textContent = `今日自动消耗 ${used.toLocaleString()} / ${cap.toLocaleString()} tokens · 待审草稿 ${drafts}/3${note}`;
+    st.textContent = `今日自动消耗 ${used.toLocaleString()} / ${cap.toLocaleString()} tokens · 待看灵感 ${drafts}/6${note}`;
   }
 }
 
@@ -3636,80 +3847,108 @@ function renderEvoLibraryList() {
   const box = document.getElementById("evoOrganList");
   if (!box) return;
   if (!allOrgansCache.length) {
-    box.innerHTML = `<div class="empty-small">尚无已进化器官，可在「创造器官」一句话生成，或开启「自主巡航」。</div>`;
+    box.innerHTML = `<div class="empty-small">还没有制作过任何器官。先在「发现灵感」挑一个感兴趣的点「开始制作」吧！</div>`;
     return;
   }
-  const ordered = [...allOrgansCache].sort((a, b) => {
-    const rank = (s) => (s === "draft" ? 0 : s === "active" ? 1 : 2);
-    return rank(a.status) - rank(b.status) || (b.updated_at || 0) - (a.updated_at || 0);
-  });
+  const ordered = [...allOrgansCache].sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
   box.innerHTML = ordered
     .map((o) => {
-      const isDraft = o.status === "draft";
       const isActive = o.status === "active";
-      const tagText = isDraft
-        ? `待审草稿 · ${o.token_cost || 0} tokens`
-        : isActive
-        ? (o.pinned ? "运行中 · 已置顶" : "运行中")
-        : "已停用";
+      const tagText = isActive ? (o.pinned ? "运行中 · 已置顶" : "运行中") : "已停用";
       const srcHtml = o.source_url && /^https?:\/\//i.test(o.source_url)
-        ? ` <a class="organ-source-link" href="${escapeHtml(o.source_url)}" target="_blank" rel="noopener noreferrer">${escapeHtml((o.source_title || "灵感来源").slice(0, 26))} ↗</a>`
+        ? ` · <a class="organ-source-link" href="${escapeHtml(o.source_url)}" target="_blank" rel="noopener noreferrer">原灵感网址 ↗</a>`
         : "";
-      const actions = isDraft
-        ? `
-          <button class="btn btn-primary btn-xs" type="button" data-organ-act="activate" data-id="${escapeHtml(o.id)}">激活挂载</button>
-          <button class="btn btn-ghost btn-xs" type="button" data-organ-act="open" data-id="${escapeHtml(o.id)}">预览试用</button>
-          <button class="btn btn-ghost btn-xs" type="button" data-organ-act="code" data-id="${escapeHtml(o.id)}">源码</button>
-          <button class="btn btn-ghost btn-xs btn-destructive-text" type="button" data-organ-act="delete" data-id="${escapeHtml(o.id)}">丢弃</button>
-        `
-        : `
-          ${isActive ? `<button class="btn btn-primary btn-xs" type="button" data-organ-act="open" data-id="${escapeHtml(o.id)}">打开</button>` : ""}
-          ${isActive ? `<button class="btn btn-ghost btn-xs" type="button" data-organ-act="pin" data-id="${escapeHtml(o.id)}">${o.pinned ? "取消置顶" : "置顶"}</button>` : ""}
-          <button class="btn btn-ghost btn-xs" type="button" data-organ-act="toggle" data-id="${escapeHtml(o.id)}">${isActive ? "停用" : "启用"}</button>
-          <button class="btn btn-ghost btn-xs" type="button" data-organ-act="code" data-id="${escapeHtml(o.id)}">源码</button>
-          <button class="btn btn-ghost btn-xs btn-destructive-text" type="button" data-organ-act="delete" data-id="${escapeHtml(o.id)}">卸载</button>
-        `;
       return `
-        <div class="evo-organ-card${isDraft ? " is-draft" : ""}">
+        <div class="evo-organ-card">
           <div class="evo-organ-top">
             <span class="evo-organ-name">${escapeHtml(o.icon || "🧬")} ${escapeHtml(o.title)}</span>
             <span class="evo-organ-tag">${escapeHtml(tagText)}</span>
           </div>
           <div class="evo-organ-desc">${escapeHtml(o.description || "")}${srcHtml}</div>
-          <div class="evo-organ-actions">${actions}</div>
+          <div class="evo-organ-actions">
+            ${isActive ? `<button class="btn btn-primary btn-xs" type="button" data-organ-act="open" data-id="${escapeHtml(o.id)}">打开</button>` : ""}
+            ${isActive ? `<button class="btn btn-ghost btn-xs" type="button" data-organ-act="pin" data-id="${escapeHtml(o.id)}">${o.pinned ? "取消置顶" : "置顶"}</button>` : ""}
+            <button class="btn btn-ghost btn-xs" type="button" data-organ-act="toggle" data-id="${escapeHtml(o.id)}">${isActive ? "停用" : "启用"}</button>
+            <button class="btn btn-ghost btn-xs" type="button" data-organ-act="code" data-id="${escapeHtml(o.id)}">源码</button>
+            <button class="btn btn-ghost btn-xs btn-destructive-text" type="button" data-organ-act="delete" data-id="${escapeHtml(o.id)}">卸载</button>
+          </div>
         </div>
       `;
     })
     .join("");
 }
 
-async function runManualEvolution() {
-  const goalEl = document.getElementById("evoGoalInput");
-  const forageEl = document.getElementById("evoForageCheck");
-  const btn = document.getElementById("btnStartEvolve");
+async function fetchNewProposals({ modeOrigin = "manual", triggerBtn = null } = {}) {
+  const hintEl = document.getElementById("evoGoalInput");
   const stepsBox = document.getElementById("evoLiveSteps");
-  if (!btn || !stepsBox) return;
+  const btn = triggerBtn || document.getElementById("btnFindProposals");
+  const origLabel = btn ? btn.textContent : "";
 
-  const goal = (goalEl ? goalEl.value : "").trim();
-  const forageOnline = forageEl ? forageEl.checked : true;
-  if (!goal && !forageOnline) {
-    alert("请输入进化需求，或勾选从 GitHub / B站采集灵感");
-    return;
+  const sources = [];
+  if (document.getElementById("evoSrcGithub")?.checked !== false) sources.push("github");
+  if (document.getElementById("evoSrcBilibili")?.checked !== false) sources.push("bilibili");
+
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "正在逛社区找灵感…";
+  }
+  if (stepsBox && modeOrigin === "manual") {
+    stepsBox.classList.remove("hidden");
+    stepsBox.innerHTML = `<div class="evo-step-line">正在从 GitHub 与 B站筛选美化及实用灵感（约 5 秒）…</div>`;
   }
 
-  btn.disabled = true;
-  btn.textContent = "进化中…";
-  stepsBox.classList.remove("hidden");
-  stepsBox.innerHTML = `<div class="evo-step-line">正在唤醒自进化架构师…</div>`;
+  try {
+    const res = await apiFetch("/api/evolution/propose", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        hint: modeOrigin === "manual" ? ((hintEl ? hintEl.value : "").trim()) : "",
+        sources: sources.length ? sources : ["github", "bilibili"],
+        mode_origin: modeOrigin,
+        replace_pending: modeOrigin === "manual",
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    if (stepsBox) stepsBox.classList.add("hidden");
+    await loadEvolutionOverview();
+    switchEvoTab("discover");
+  } catch (err) {
+    if (stepsBox) {
+      stepsBox.classList.remove("hidden");
+      stepsBox.innerHTML = `<div class="evo-step-line"><strong>[提示]</strong><span>${escapeHtml(err.message || String(err))}</span></div>`;
+    } else {
+      alert(err.message || "获取灵感失败");
+    }
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origLabel;
+    }
+  }
+}
+
+async function startBuildEvolution({ proposalId = "", directGoal = "", triggerBtn = null } = {}) {
+  const stepsBox = document.getElementById("evoLiveSteps");
+  const origLabel = triggerBtn ? triggerBtn.textContent : "";
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = "正在写代码制作…";
+  }
+  if (stepsBox) {
+    stepsBox.classList.remove("hidden");
+    stepsBox.innerHTML = `<div class="evo-step-line">已确认！正在为你编写前后端代码并执行沙箱自测…</div>`;
+  }
 
   try {
     const resp = await apiFetch("/api/evolution/evolve/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        goal,
+        goal: directGoal,
+        proposal_id: proposalId,
         sources: ["github", "bilibili"],
-        forage_online: forageOnline,
+        forage_online: Boolean(!proposalId && directGoal),
       }),
     });
     if (!resp.ok || !resp.body) {
@@ -3731,7 +3970,7 @@ async function runManualEvolution() {
         const line = block.trim();
         if (!line.startsWith("data:")) continue;
         const ev = JSON.parse(line.slice(5).trim());
-        if (ev.type === "evo_step") {
+        if (ev.type === "evo_step" && stepsBox) {
           const item = document.createElement("div");
           item.className = "evo-step-line";
           item.innerHTML = `<strong>[${escapeHtml(String(ev.step || "").toUpperCase())}]</strong><span>${escapeHtml(ev.detail || "")}</span>`;
@@ -3739,30 +3978,33 @@ async function runManualEvolution() {
           stepsBox.scrollTop = stepsBox.scrollHeight;
         } else if (ev.type === "evo_complete") {
           evolvedOrgan = ev.organ;
-          const okLine = document.createElement("div");
-          okLine.className = "evo-step-line";
-          okLine.innerHTML = `<strong>[完成]</strong><span>已挂载「${escapeHtml(evolvedOrgan?.title || "新器官")}」（消耗 ${Number(ev.token_cost || 0)} tokens）</span>`;
-          stepsBox.appendChild(okLine);
         } else if (ev.type === "evo_error") {
-          throw new Error(ev.message || "进化自测未通过");
+          throw new Error(ev.message || "制作自测未通过");
         }
       }
     }
 
+    if (stepsBox) stepsBox.classList.add("hidden");
+    await refreshStatus();
     await loadEvolutionOverview();
     if (evolvedOrgan) {
-      if (goalEl) goalEl.value = "";
+      const goalEl = document.getElementById("evoGoalInput");
+      if (goalEl && directGoal) goalEl.value = "";
       document.getElementById("evoModal")?.classList.add("hidden");
       openOrganInStage(evolvedOrgan);
     }
   } catch (err) {
-    const failLine = document.createElement("div");
-    failLine.className = "evo-step-line";
-    failLine.innerHTML = `<strong>[拦截]</strong><span>${escapeHtml(err.message || String(err))}</span>`;
-    stepsBox.appendChild(failLine);
+    if (stepsBox) {
+      const failLine = document.createElement("div");
+      failLine.className = "evo-step-line";
+      failLine.innerHTML = `<strong>[拦截]</strong><span>${escapeHtml(err.message || String(err))}</span>`;
+      stepsBox.appendChild(failLine);
+    }
   } finally {
-    btn.disabled = false;
-    btn.textContent = "开始进化";
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = origLabel;
+    }
   }
 }
 
@@ -3772,8 +4014,7 @@ if (elBtnOpenEvo) {
     if (isGuestRole()) return;
     document.getElementById("evoModal")?.classList.remove("hidden");
     await loadEvolutionOverview();
-    const hasDrafts = allOrgansCache.some((o) => o.status === "draft");
-    if (hasDrafts) switchEvoTab("library");
+    switchEvoTab("discover");
   });
 }
 
@@ -3784,12 +4025,46 @@ if (elEvoTabs) {
     if (!btn) return;
     const tab = btn.getAttribute("data-evo-tab");
     switchEvoTab(tab);
-    if (tab === "library" || tab === "auto") loadEvolutionOverview();
+    loadEvolutionOverview();
   });
 }
 
-const elBtnStartEvolve = document.getElementById("btnStartEvolve");
-if (elBtnStartEvolve) elBtnStartEvolve.addEventListener("click", runManualEvolution);
+const elBtnFindProposals = document.getElementById("btnFindProposals");
+if (elBtnFindProposals) {
+  elBtnFindProposals.addEventListener("click", () => {
+    fetchNewProposals({ modeOrigin: "manual", triggerBtn: elBtnFindProposals });
+  });
+}
+
+const elBtnDirectBuild = document.getElementById("btnDirectBuild");
+if (elBtnDirectBuild) {
+  elBtnDirectBuild.addEventListener("click", () => {
+    const val = (document.getElementById("evoGoalInput")?.value || "").trim();
+    if (!val) {
+      alert("若想跳过灵感提案直接制作，请先在左侧输入框写明你要做的具体功能");
+      return;
+    }
+    startBuildEvolution({ directGoal: val, triggerBtn: elBtnDirectBuild });
+  });
+}
+
+const elEvoProposalList = document.getElementById("evoProposalList");
+if (elEvoProposalList) {
+  elEvoProposalList.addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-prop-act]");
+    if (!btn) return;
+    const act = btn.getAttribute("data-prop-act");
+    const pid = btn.getAttribute("data-id");
+    if (!pid) return;
+
+    if (act === "dismiss") {
+      await apiFetch(`/api/evolution/proposals/${encodeURIComponent(pid)}`, { method: "DELETE" });
+      await loadEvolutionOverview();
+    } else if (act === "build") {
+      await startBuildEvolution({ proposalId: pid, triggerBtn: btn });
+    }
+  });
+}
 
 const elOrganDockBar = document.getElementById("organDockBar");
 if (elOrganDockBar) {
@@ -3807,7 +4082,7 @@ if (elOrganDockBar) {
     }
     if (e.target.closest("[data-open-evo-modal]")) {
       document.getElementById("evoModal")?.classList.remove("hidden");
-      switchEvoTab("create");
+      switchEvoTab("discover");
       loadEvolutionOverview();
     }
   });
@@ -3836,13 +4111,6 @@ if (elEvoOrganList) {
     if (act === "open") {
       document.getElementById("evoModal")?.classList.add("hidden");
       openOrganInStage(org);
-    } else if (act === "activate") {
-      await apiFetch(`/api/evolution/organs/${encodeURIComponent(oid)}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status: "active", pinned: true }),
-      });
-      await loadEvolutionOverview();
     } else if (act === "pin") {
       await apiFetch(`/api/evolution/organs/${encodeURIComponent(oid)}`, {
         method: "PATCH",
@@ -3857,12 +4125,18 @@ if (elEvoOrganList) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status: nextStatus }),
       });
-      if (nextStatus === "disabled" && activeStageOrganId === oid) closeOrganStage();
+      if (nextStatus === "disabled") {
+        if (activeStageOrganId === oid) closeOrganStage();
+        if (org.has_theme) resetLuminaTheme();
+      }
+      await refreshStatus();
       await loadEvolutionOverview();
     } else if (act === "delete") {
       if (!confirm(`确定彻底卸载「${org.title}」？`)) return;
       await apiFetch(`/api/evolution/organs/${encodeURIComponent(oid)}`, { method: "DELETE" });
       if (activeStageOrganId === oid) closeOrganStage();
+      if (org.has_theme) resetLuminaTheme();
+      await refreshStatus();
       await loadEvolutionOverview();
     } else if (act === "code") {
       const res = await apiFetch(`/api/evolution/organs/${encodeURIComponent(oid)}`);
@@ -3914,77 +4188,7 @@ if (elBtnSaveEvoAuto) {
 
 const elBtnEvoAutoRunNow = document.getElementById("btnEvoAutoRunNow");
 if (elBtnEvoAutoRunNow) {
-  elBtnEvoAutoRunNow.addEventListener("click", async () => {
-    const autoSteps = document.getElementById("evoAutoLiveSteps");
-    const sources = [];
-    if (document.getElementById("evoSrcGithub")?.checked) sources.push("github");
-    if (document.getElementById("evoSrcBilibili")?.checked) sources.push("bilibili");
-
-    elBtnEvoAutoRunNow.disabled = true;
-    elBtnEvoAutoRunNow.textContent = "正在觅食生成…";
-    if (autoSteps) {
-      autoSteps.classList.remove("hidden");
-      autoSteps.innerHTML = `<div class="evo-step-line">正在连接 GitHub / B站采集灵感…</div>`;
-    }
-    try {
-      const resp = await apiFetch("/api/evolution/evolve/stream", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          goal: "",
-          sources: sources.length ? sources : ["github", "bilibili"],
-          forage_online: true,
-          mode_origin: "auto",
-        }),
-      });
-      if (!resp.ok || !resp.body) {
-        const errData = await resp.json().catch(() => ({}));
-        throw new Error(errData.detail || `HTTP ${resp.status}`);
-      }
-      const reader = resp.body.getReader();
-      const decoder = new TextDecoder("utf-8");
-      let buf = "";
-      let finishedDraft = null;
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        const parts = buf.split("\n\n");
-        buf = parts.pop() || "";
-        for (const block of parts) {
-          const line = block.trim();
-          if (!line.startsWith("data:")) continue;
-          const ev = JSON.parse(line.slice(5).trim());
-          if (ev.type === "evo_step" && autoSteps) {
-            const row = document.createElement("div");
-            row.className = "evo-step-line";
-            row.innerHTML = `<strong>[${escapeHtml(String(ev.step || "").toUpperCase())}]</strong><span>${escapeHtml(ev.detail || "")}</span>`;
-            autoSteps.appendChild(row);
-            autoSteps.scrollTop = autoSteps.scrollHeight;
-          } else if (ev.type === "evo_complete") {
-            finishedDraft = ev.organ;
-          } else if (ev.type === "evo_error") {
-            throw new Error(ev.message || "自主觅食未通过沙箱自测");
-          }
-        }
-      }
-      await loadEvolutionOverview();
-      if (finishedDraft) {
-        if (autoSteps) autoSteps.classList.add("hidden");
-        switchEvoTab("library");
-      }
-    } catch (err) {
-      if (autoSteps) {
-        const failRow = document.createElement("div");
-        failRow.className = "evo-step-line";
-        failRow.innerHTML = `<strong>[异常]</strong><span>${escapeHtml(err.message || String(err))}</span>`;
-        autoSteps.appendChild(failRow);
-      } else {
-        alert(err.message || "自主觅食失败");
-      }
-    } finally {
-      elBtnEvoAutoRunNow.disabled = false;
-      elBtnEvoAutoRunNow.textContent = "立即觅食一次";
-    }
+  elBtnEvoAutoRunNow.addEventListener("click", () => {
+    fetchNewProposals({ modeOrigin: "auto", triggerBtn: elBtnEvoAutoRunNow });
   });
 }

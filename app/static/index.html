@@ -4,9 +4,10 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Lumina Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261226a" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261226b" />
 </head>
 <body>
+  <canvas id="luminaAmbientCanvas" class="ambient-canvas hidden" aria-hidden="true"></canvas>
   <div class="app-shell" id="appShell">
     <!-- 左侧导航与历史对话栏（参考 Gemini 侧边栏布局） -->
     <aside class="app-sidebar" id="appSidebar" aria-label="导航与历史对话">
@@ -500,25 +501,23 @@
       </div>
 
       <div class="auth-role-tabs evo-tabs" id="evoTabs" role="tablist">
-        <button class="auth-role-tab active" data-evo-tab="create" type="button" role="tab">创造器官</button>
-        <button class="auth-role-tab" data-evo-tab="library" type="button" role="tab">器官库 <span id="evoTabDraftCount" class="evo-tab-pill hidden">0</span></button>
+        <button class="auth-role-tab active" data-evo-tab="discover" type="button" role="tab">发现灵感 <span id="evoTabDraftCount" class="evo-tab-pill hidden">0</span></button>
+        <button class="auth-role-tab" data-evo-tab="library" type="button" role="tab">已装器官</button>
         <button class="auth-role-tab" data-evo-tab="auto" type="button" role="tab">自主巡航</button>
       </div>
 
-      <!-- Tab 1: 主动造器官 (Mode A) -->
-      <div id="evoPaneCreate" class="evo-pane">
-        <textarea id="evoGoalInput" class="evo-goal-input" rows="3" placeholder="输入想长出的新功能，或粘贴 GitHub 仓库 / B站链接（也可在聊天框直接发 /evolve …）"></textarea>
-        <div class="evo-create-bar">
-          <label class="evo-check-pill">
-            <input id="evoForageCheck" type="checkbox" checked />
-            <span>先逛 GitHub / B站采集灵感</span>
-          </label>
-          <button id="btnStartEvolve" class="btn btn-primary" type="button">开始进化</button>
+      <!-- Tab 1: 先看灵感用途与真实原网址，感兴趣再点制作 -->
+      <div id="evoPaneDiscover" class="evo-pane">
+        <div class="evo-discover-bar">
+          <input id="evoGoalInput" class="evo-hint-input" type="text" placeholder="输入偏好方向（如：网页美化、专注效率、背单词… 留空自动推荐）" />
+          <button id="btnFindProposals" class="btn btn-primary" type="button">找新灵感</button>
+          <button id="btnDirectBuild" class="btn btn-ghost" type="button" title="跳过提案，直接按输入框描述写代码">直接制作</button>
         </div>
         <div id="evoLiveSteps" class="evo-steps-box hidden"></div>
+        <div id="evoProposalList" class="evo-proposal-list"></div>
       </div>
 
-      <!-- Tab 2: 器官库与待审草稿 -->
+      <!-- Tab 2: 已安装的器官管理 -->
       <div id="evoPaneLibrary" class="evo-pane hidden">
         <div id="evoOrganList" class="evo-organ-list"></div>
         <div id="evoCodeDrawer" class="evo-code-drawer hidden">
@@ -530,10 +529,10 @@
         </div>
       </div>
 
-      <!-- Tab 3: 夜间低功耗自主进化 (Mode B) -->
+      <!-- Tab 3: 夜间低功耗自主觅食提案 (Mode B) -->
       <div id="evoPaneAuto" class="evo-pane hidden">
         <div class="evo-setting-row">
-          <span>定时逛 GitHub / B站攒进化提案</span>
+          <span>定时去 GitHub / B站找灵感提案（由你确认后再制作）</span>
           <input id="evoAutoSwitch" type="checkbox" class="doc-check" />
         </div>
         <div class="evo-setting-row">
@@ -559,10 +558,9 @@
             <option value="24000">24,000 tokens (≈ ¥0.04)</option>
           </select>
         </div>
-        <div id="evoBudgetStatus" class="evo-budget-bar">今日自动消耗 0 / 12,000 tokens · 待审草稿满 3 个自动停跑</div>
-        <div id="evoAutoLiveSteps" class="evo-steps-box hidden"></div>
+        <div id="evoBudgetStatus" class="evo-budget-bar">今日自动消耗 0 / 12,000 tokens · 待看灵感满 6 个自动停跑</div>
         <div class="modal-footer">
-          <button id="btnEvoAutoRunNow" class="btn btn-ghost" type="button">立即觅食一次</button>
+          <button id="btnEvoAutoRunNow" class="btn btn-ghost" type="button">立即找一批灵感</button>
           <button id="btnSaveEvoAuto" class="btn btn-primary" type="button">保存设置</button>
         </div>
       </div>
@@ -586,6 +584,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261226a"></script>
+  <script src="/static/app.js?v=20261226b"></script>
 </body>
 </html>

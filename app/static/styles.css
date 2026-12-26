@@ -3083,6 +3083,32 @@ input:focus,
 }
 
 /* ================= Self-Evolution Cabin & Organ Sandbox ================= */
+.ambient-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0.92;
+}
+
+body.has-evolved-ambient .app-shell {
+  position: relative;
+  z-index: 1;
+  background: transparent;
+}
+
+body.has-evolved-ambient .app-main {
+  background: transparent;
+}
+
+body.has-evolved-ambient .app-sidebar {
+  background: rgba(255, 255, 255, 0.76);
+  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
+}
+
 .evo-nav-badge,
 .evo-tab-pill {
   margin-left: auto;
@@ -3205,7 +3231,7 @@ input:focus,
 }
 
 .evo-modal {
-  max-width: 560px;
+  max-width: 610px;
 }
 
 .evo-tabs {
@@ -3216,34 +3242,141 @@ input:focus,
 .evo-pane {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 
-.evo-goal-input {
-  width: 100%;
-  resize: vertical;
-  min-height: 76px;
-  padding: 10px 12px;
-  border-radius: 12px;
+.evo-discover-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.evo-hint-input {
+  flex: 1;
+  min-width: 190px;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 10px;
   border: 0.5px solid var(--separator);
   background: var(--bg-2);
   font-family: var(--font);
-  font-size: 13.5px;
+  font-size: 13px;
   color: var(--label);
   outline: none;
 }
 
-.evo-goal-input:focus {
+.evo-hint-input:focus {
   background: #ffffff;
   border-color: var(--accent-fill);
 }
 
-.evo-create-bar {
+.evo-proposal-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 370px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.evo-prop-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--bg-2);
+  border: 0.5px solid var(--separator);
+}
+
+.evo-prop-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.evo-prop-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--label);
+}
+
+.evo-cat-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: #ffffff;
+  color: var(--accent-fill);
+  white-space: nowrap;
+}
+
+.evo-cat-badge.cat-aesthetic {
+  background: #f3ecff;
+  color: #6e3ff3;
+}
+
+.evo-cat-badge.cat-utility {
+  background: #e8f4ff;
+  color: #0071e3;
+}
+
+.evo-cat-badge.cat-interactive {
+  background: #eaf9f0;
+  color: #1e8e4e;
+}
+
+.evo-prop-what {
+  font-size: 13px;
+  color: var(--label);
+  line-height: 1.5;
+}
+
+.evo-prop-effect {
+  font-size: 12px;
+  color: var(--label-2);
+  line-height: 1.45;
+}
+
+.evo-prop-url-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: #ffffff;
+  border: 0.5px solid var(--separator);
+  font-size: 12px;
+}
+
+.evo-prop-url-label {
+  color: var(--label-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.evo-prop-url-link {
+  flex-shrink: 0;
+  color: var(--accent-fill);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.evo-prop-url-link:hover {
+  text-decoration: underline;
+}
+
+.evo-prop-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 2px;
 }
 
 .evo-check-pill {
