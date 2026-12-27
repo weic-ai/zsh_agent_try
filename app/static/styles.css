@@ -3126,11 +3126,18 @@ input:focus,
   text-align: center;
 }
 
-.guest-logs-modal {
-  width: min(820px, 94vw);
-  max-height: 84vh;
+.modal.guest-logs-modal {
+  max-width: 840px;
+  width: min(840px, 94vw);
+  height: min(80dvh, 680px);
+  max-height: 86dvh;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
+}
+
+.guest-logs-modal .modal-header {
+  flex-shrink: 0;
 }
 
 .guest-logs-title-wrap {
@@ -3149,6 +3156,7 @@ input:focus,
 }
 
 .guest-logs-toolbar {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -3164,6 +3172,10 @@ input:focus,
 }
 
 .guest-logs-empty {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   padding: 44px 16px;
   text-align: center;
   color: var(--label-3, rgba(60, 60, 67, 0.5));
@@ -3171,21 +3183,23 @@ input:focus,
 }
 
 .guest-logs-split {
+  flex: 1 1 0;
+  min-height: 0;
   display: grid;
-  grid-template-columns: 250px minmax(0, 1fr);
+  grid-template-columns: 245px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   gap: 12px;
-  margin-top: 12px;
-  min-height: 340px;
-  max-height: 58vh;
+  margin-top: 6px;
   overflow: hidden;
 }
 
 .guest-logs-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+  min-height: 0;
+  height: 100%;
   overflow-y: auto;
-  padding-right: 4px;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  padding-right: 6px;
   border-right: 1px solid var(--separator, rgba(60, 60, 67, 0.12));
 }
 
@@ -3194,6 +3208,7 @@ input:focus,
   display: flex;
   flex-direction: column;
   gap: 4px;
+  margin-bottom: 6px;
   padding: 9px 28px 9px 11px;
   border-radius: 11px;
   background: transparent;
@@ -3258,11 +3273,12 @@ input:focus,
 }
 
 .guest-logs-detail {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+  min-height: 0;
+  height: 100%;
   overflow-y: auto;
-  padding: 4px 6px 8px 2px;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  padding: 4px 10px 18px 2px;
 }
 
 .guest-detail-head {
@@ -3271,6 +3287,7 @@ input:focus,
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  margin-bottom: 10px;
   padding-bottom: 8px;
   border-bottom: 1px solid var(--separator, rgba(60, 60, 67, 0.1));
   font-size: 12px;
@@ -3281,6 +3298,7 @@ input:focus,
   display: flex;
   flex-direction: column;
   gap: 4px;
+  margin-bottom: 10px;
   padding: 10px 12px;
   border-radius: 12px;
   font-size: 13.5px;
@@ -3313,16 +3331,21 @@ input:focus,
 }
 
 @media (max-width: 720px) {
+  .modal.guest-logs-modal {
+    height: 85dvh;
+    max-height: 88dvh;
+    padding: 16px;
+  }
+
   .guest-logs-split {
-    grid-template-columns: 1fr;
-    max-height: 66vh;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(88px, 155px) minmax(0, 1fr);
   }
 
   .guest-logs-list {
-    max-height: 170px;
     border-right: none;
     border-bottom: 1px solid var(--separator, rgba(60, 60, 67, 0.12));
-    padding-bottom: 8px;
+    padding-bottom: 6px;
   }
 
   .guest-log-item-del {

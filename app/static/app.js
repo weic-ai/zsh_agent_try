@@ -3538,6 +3538,8 @@ if (elGuestLogsSessionList) {
     if (item) {
       selectedGuestLogId = item.getAttribute("data-guest-sid") || "";
       renderGuestLogsModal();
+      const paneEl = document.getElementById("guestLogsMessagePane");
+      if (paneEl) paneEl.scrollTop = 0;
     }
   });
 }
