@@ -16,6 +16,7 @@ let activeFollowUp = null; // { msgId, excerpt, fullText }
 let currentSessionUpdatedAt = 0;
 let cloudSyncReady = false;
 let adminLocalRestored = false;
+let guestMemoryInitialized = false;
 
 function isGuestRole() {
   return currentUserRole === "guest";
@@ -215,19 +216,21 @@ function readLocalSessions() {
 let sessionsCache = [];
 
 function readSessions() {
-  if (currentUserRole !== "admin") return [];
+  if (!currentUserRole) return [];
   return sessionsCache;
 }
 
 function writeSessions(sessions) {
-  if (currentUserRole !== "admin") {
+  if (!currentUserRole) {
     sessionsCache = [];
     return;
   }
   sessionsCache = Array.isArray(sessions) ? sessions.slice(0, MAX_SESSIONS) : [];
-  try {
-    localStorage.setItem(SESSION_LIST_KEY, JSON.stringify(sessionsCache));
-  } catch (_) {}
+  if (currentUserRole === "admin") {
+    try {
+      localStorage.setItem(SESSION_LIST_KEY, JSON.stringify(sessionsCache));
+    } catch (_) {}
+  }
 }
 
 const pendingSessionSaves = new Map(); // sessionId -> { timerId, record, retries }
@@ -401,9 +404,10 @@ function formatSessionTime(ts) {
 }
 
 function persistCurrentSession() {
-  if (currentUserRole !== "admin") {
+  if (!currentUserRole) {
     return;
   }
+  const isAdmin = currentUserRole === "admin";
   const sessions = [...readSessions()];
   if (!chatHistory.length) {
     if (currentSessionId) {
@@ -412,9 +416,13 @@ function persistCurrentSession() {
       writeSessions(next);
       currentSessionId = null;
       currentSessionUpdatedAt = 0;
-      localStorage.removeItem(ACTIVE_SESSION_KEY);
+      if (isAdmin) {
+        localStorage.removeItem(ACTIVE_SESSION_KEY);
+      }
       renderSessionList();
-      deleteSessionFromCloud(orphanId);
+      if (isAdmin) {
+        deleteSessionFromCloud(orphanId);
+      }
     }
     return;
   }
@@ -445,15 +453,19 @@ function persistCurrentSession() {
   else sessions.unshift(record);
   sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   writeSessions(sessions.slice(0, MAX_SESSIONS));
-  localStorage.setItem(ACTIVE_SESSION_KEY, currentSessionId);
+  if (isAdmin) {
+    localStorage.setItem(ACTIVE_SESSION_KEY, currentSessionId);
+  }
   renderSessionList();
-  saveSessionToCloud(record);
+  if (isAdmin) {
+    saveSessionToCloud(record);
+  }
 }
 
 function renderSessionList() {
   const list = document.getElementById("sessionList");
   if (!list) return;
-  if (isGuestRole()) {
+  if (!currentUserRole) {
     if (elSessionCountMeta) elSessionCountMeta.textContent = "0";
     list.innerHTML = "";
     return;
@@ -716,21 +728,6 @@ function loadSession(id, { closeDrawer = true } = {}) {
 }
 
 function startNewSession() {
-  if (isGuestRole()) {
-    stopGeneration();
-    clearFollowUp();
-    currentSessionId = null;
-    currentSessionUpdatedAt = 0;
-    chatHistory = [];
-    setRunButtonStreaming(false);
-    updateMemoryCounter();
-    resetDagUI();
-    resetEvidencePanel();
-    showWelcome();
-    renderSessionList();
-    closeSessionDrawer();
-    return;
-  }
   if (chatHistory.length && currentSessionId) {
     persistCurrentSession();
   }
@@ -738,7 +735,9 @@ function startNewSession() {
   currentSessionId = null;
   currentSessionUpdatedAt = 0;
   chatHistory = [];
-  localStorage.removeItem(ACTIVE_SESSION_KEY);
+  if (currentUserRole === "admin") {
+    localStorage.removeItem(ACTIVE_SESSION_KEY);
+  }
   setRunButtonStreaming(false);
   updateMemoryCounter();
   resetDagUI();
@@ -749,7 +748,10 @@ function startNewSession() {
 }
 
 function deleteSession(id) {
-  if (!confirm("删除该历史会话？云端与所有同步设备上的该条会话将一并移除。")) return;
+  const promptText = isGuestRole()
+    ? "删除该条临时对话？"
+    : "删除该历史会话？云端与所有同步设备上的该条会话将一并移除。";
+  if (!confirm(promptText)) return;
   const live = activeStreams.get(id);
   if (live) {
     live.deleted = true;
@@ -758,13 +760,17 @@ function deleteSession(id) {
   }
   const sessions = readSessions().filter((s) => s.id !== id);
   writeSessions(sessions);
-  deleteSessionFromCloud(id);
+  if (currentUserRole === "admin") {
+    deleteSessionFromCloud(id);
+  }
   if (currentSessionId === id) {
     clearFollowUp();
     currentSessionId = null;
     currentSessionUpdatedAt = 0;
     chatHistory = [];
-    localStorage.removeItem(ACTIVE_SESSION_KEY);
+    if (currentUserRole === "admin") {
+      localStorage.removeItem(ACTIVE_SESSION_KEY);
+    }
     setRunButtonStreaming(false);
     updateMemoryCounter();
     resetDagUI();
@@ -1327,15 +1333,19 @@ function applyRoleUI(role) {
   if (elGuestLogsNav) elGuestLogsNav.classList.toggle("hidden", isGuest);
   if (elFolderHead) elFolderHead.classList.toggle("hidden", isGuest);
   if (elSidebarFolderList) elSidebarFolderList.classList.toggle("hidden", isGuest);
-  if (elHistoryHead) elHistoryHead.classList.toggle("hidden", isGuest);
-  if (elSearchBtn) elSearchBtn.classList.toggle("hidden", isGuest);
+  if (elHistoryHead) elHistoryHead.classList.remove("hidden");
+  if (elSearchBtn) elSearchBtn.classList.remove("hidden");
   if (elSyncNote) elSyncNote.classList.toggle("hidden", isGuest);
-  if (isGuest && elSessionSearchWrap) elSessionSearchWrap.classList.add("hidden");
 
   if (isGuest) {
-    sessionsCache = [];
+    // 访客仅在当前页面会话内存中保留多对话历史列表（定时 refreshStatus 不清空，刷新或重进网页自动清零）
+    if (!guestMemoryInitialized) {
+      guestMemoryInitialized = true;
+      sessionsCache = [];
+    }
     renderSessionList();
   } else if (!adminLocalRestored) {
+    guestMemoryInitialized = false;
     adminLocalRestored = true;
     sessionsCache = readLocalSessions();
     const activeId = localStorage.getItem(ACTIVE_SESSION_KEY);
@@ -1925,11 +1935,7 @@ function finalizeAssistantReply(streamState, replyMarkdown, reasoningText = "", 
     return;
   }
 
-  if (isGuestRole()) {
-    return;
-  }
-
-  // 用户已切到其他对话或新建窗口：将后台生成的完整回复静默写入原会话并同步云端
+  // 用户已切到其他对话或新建窗口：将后台生成的完整回复写入原会话（管理员同步云端，访客仅保留在本次页面内存）
   const sessions = [...readSessions()];
   const idx = sessions.findIndex((s) => s.id === sessionId);
   const now = Date.now();
@@ -1946,7 +1952,9 @@ function finalizeAssistantReply(streamState, replyMarkdown, reasoningText = "", 
     sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     writeSessions(sessions.slice(0, MAX_SESSIONS));
     renderSessionList();
-    saveSessionToCloud(updated);
+    if (currentUserRole === "admin") {
+      saveSessionToCloud(updated);
+    }
   }
 }
 
