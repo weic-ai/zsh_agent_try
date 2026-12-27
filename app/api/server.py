@@ -27,7 +27,7 @@ from app.agent.chat_agent import GeneralChatAgent, IntentRouter
 from app.agent.deep_research import DeepResearchAgent
 from app.api.assets import SVG_ASSETS
 from app.core.config import LLMConfig
-from app.core.database import AppSettingsStore, EmbeddingCacheStore, SessionStore
+from app.core.database import AppSettingsStore, EmbeddingCacheStore, GuestLogStore, SessionStore
 from app.core.llm_client import AsyncLLMClient
 from app.core.trace import TraceCollector
 from app.rag.chunker import DocumentChunk, SemanticChunker
@@ -70,6 +70,7 @@ class ChatTurnItem(BaseModel):
 
 class AgentStreamRequest(BaseModel):
     query: str = Field(default="", max_length=4000, description="用户输入消息（有附件时允许为空）")
+    session_id: str = Field(default="", max_length=120, description="可选：客户端当前会话 ID，用于访客单页内多轮对话分组")
     agent_mode: str = Field(default="auto", pattern="^(auto|chat|research)$")
     retrieval_mode: str = Field(default="hybrid", pattern="^(hybrid|bm25|vector)$")
     report_style: str = Field(default="concise", pattern="^(concise|audit|full)$")
@@ -303,6 +304,7 @@ LLMConfig._load_local_dotenv()
 _SESSION_STORE_CACHE: dict[Path, SessionStore] = {}
 _EMBED_CACHE_POOL: dict[Path, EmbeddingCacheStore] = {}
 _SETTINGS_STORE_CACHE: dict[Path, AppSettingsStore] = {}
+_GUEST_LOG_STORE_CACHE: dict[Path, GuestLogStore] = {}
 
 
 def _embedding_cache() -> EmbeddingCacheStore:
@@ -320,6 +322,15 @@ def _settings_store() -> AppSettingsStore:
     if store is None:
         store = AppSettingsStore(db_path=db_path)
         _SETTINGS_STORE_CACHE[db_path] = store
+    return store
+
+
+def _guest_log_store() -> GuestLogStore:
+    db_path = Path(SESSION_DB_PATH)
+    store = _GUEST_LOG_STORE_CACHE.get(db_path)
+    if store is None:
+        store = GuestLogStore(db_path=db_path, retention_days=3)
+        _GUEST_LOG_STORE_CACHE[db_path] = store
     return store
 
 
@@ -909,6 +920,72 @@ async def remove_chat_session(session_id: str, request: Request) -> dict:
     return {"ok": True, "deleted": deleted}
 
 
+def _mask_ip_for_audit(raw_ip: str) -> str:
+    ip = (raw_ip or "").strip()
+    if not ip or ip in {"unknown", "untrusted-proxy"}:
+        return ""
+    if ip in {"127.0.0.1", "::1", "localhost"}:
+        return "本机"
+    if "." in ip:
+        parts = ip.split(".")
+        if len(parts) == 4:
+            return f"{parts[0]}.{parts[1]}.*.*"
+    if ":" in ip:
+        parts = [p for p in ip.split(":") if p]
+        if len(parts) >= 2:
+            return f"{parts[0]}:{parts[1]}:*"
+    return ip[:16]
+
+
+def _resolve_guest_audit_ids(request: Request, client_session_id: str = "") -> tuple[str, str, str]:
+    """为访客对话生成稳定的审计会话编号、匿名访客短标识与脱敏 IP 段."""
+    sb_key = _resolve_guest_sandbox_key(request)
+    raw_ip = _client_ip(request)
+    if sb_key:
+        ctx_part, _, tab_part = sb_key.partition(":")
+    else:
+        ua = request.headers.get("user-agent", "")[:80]
+        ctx_part = hashlib.sha256(f"{raw_ip}|{ua}".encode("utf-8")).hexdigest()[:16]
+        tab_part = "visit"
+    visitor_code = hashlib.sha256(f"vtag:{ctx_part}".encode("utf-8")).hexdigest()[:4]
+    visitor_tag = f"访客 #{visitor_code}"
+    clean_csid = "".join(ch for ch in (client_session_id or "")[:64] if ch.isalnum() or ch in ("-", "_"))
+    sid_seed = f"{ctx_part}:{tab_part}:{clean_csid or 'main'}"
+    guest_sid = "gs-" + hashlib.sha256(sid_seed.encode("utf-8")).hexdigest()[:16]
+    return guest_sid, visitor_tag, _mask_ip_for_audit(raw_ip)
+
+
+@app.get("/api/guest-logs")
+async def list_guest_chat_logs(request: Request) -> dict:
+    """管理员查看最近 3 天内的访客对话记录（每次读取均先自动清理超 3 天过期数据）."""
+    _require_admin(request)
+    store = _guest_log_store()
+    sessions = await asyncio.to_thread(store.list_sessions, 100)
+    return {
+        "ok": True,
+        "retention_days": store.retention_days,
+        "sessions": sessions,
+    }
+
+
+@app.delete("/api/guest-logs")
+async def clear_all_guest_chat_logs(request: Request) -> dict:
+    """管理员手动一键清空全部访客对话记录."""
+    _require_admin(request)
+    cleared = await asyncio.to_thread(_guest_log_store().clear_all)
+    return {"ok": True, "cleared": cleared}
+
+
+@app.delete("/api/guest-logs/{guest_session_id}")
+async def delete_single_guest_chat_log(guest_session_id: str, request: Request) -> dict:
+    """管理员删除单条访客对话记录."""
+    _require_admin(request)
+    deleted = await asyncio.to_thread(_guest_log_store().delete_session, guest_session_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="该访客对话不存在或已过期清除")
+    return {"ok": True, "deleted": True}
+
+
 @app.get("/api/status")
 async def get_status(request: Request) -> dict:
     await runtime.ensure_ready()
@@ -939,6 +1016,7 @@ async def get_status(request: Request) -> dict:
 
     text_chunks = [c for c in runtime.retriever.chunks if c.modality == "text"]
     img_chunks = [c for c in runtime.retriever.chunks if c.modality == "image"]
+    guest_log_count = await asyncio.to_thread(_guest_log_store().count_sessions)
     return {
         "role": "admin",
         "provider": cfg.provider,
@@ -949,6 +1027,7 @@ async def get_status(request: Request) -> dict:
         "allow_key_update": _allow_key_update(),
         "auth_required": bool(_access_token() or _guest_token()),
         "guest_configured": bool(_guest_token()),
+        "guest_log_count": guest_log_count,
         "total_chunks": len(runtime.retriever.chunks),
         "text_chunk_count": len(text_chunks),
         "image_chunk_count": len(img_chunks),
@@ -1958,18 +2037,25 @@ async def stream_agent(req: AgentStreamRequest, request: Request) -> StreamingRe
         active_chat_agent = sb.chat_agent
         active_research_agent = sb.agent
         active_folders: list[str] = []
+        guest_audit_sid, guest_visitor_tag, guest_ip_masked = _resolve_guest_audit_ids(request, req.session_id)
     else:
         active_uploads = UPLOAD_REGISTRY
         active_retriever = runtime.retriever
         active_chat_agent = runtime.chat_agent
         active_research_agent = runtime.agent
         active_folders = runtime.all_folders()
+        guest_audit_sid, guest_visitor_tag, guest_ip_masked = "", "", ""
 
     async def _event_gen() -> AsyncIterator[str]:
         tracer = TraceCollector()
         event_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         think_t0: float | None = None
         think_t1: float | None = None
+        guest_user_logged = False
+        guest_stream_parts: list[str] = []
+        guest_final_reply = ""
+        guest_final_route = "chat"
+        guest_completed = False
 
         def push_reasoning(piece: str) -> None:
             nonlocal think_t0, think_t1
@@ -1985,6 +2071,8 @@ async def stream_agent(req: AgentStreamRequest, request: Request) -> StreamingRe
             if piece:
                 if think_t0 is not None and think_t1 is None:
                     think_t1 = time.perf_counter()
+                if is_guest:
+                    guest_stream_parts.append(piece)
                 event_queue.put_nowait({"type": "token_delta", "delta": piece})
 
         def calc_reasoning_ms() -> int:
@@ -2011,7 +2099,27 @@ async def stream_agent(req: AgentStreamRequest, request: Request) -> StreamingRe
                 yield f"data: {json.dumps({'type': 'error', 'message': '请输入消息或添加附件后再发送'}, ensure_ascii=False)}\n\n"
                 return
 
+            if is_guest:
+                att_names = [
+                    str(active_uploads[fid].get("filename") or fid)
+                    for fid in req.attachments
+                    if fid in active_uploads
+                ]
+                att_prefix = f"[上传附件: {', '.join(att_names)}] " if att_names else ""
+                user_audit_text = f"{att_prefix}{raw_q}".strip() or "[发送附件]"
+                await asyncio.to_thread(
+                    _guest_log_store().append_message,
+                    guest_audit_sid,
+                    guest_visitor_tag,
+                    guest_ip_masked,
+                    "user",
+                    user_audit_text,
+                    "chat",
+                )
+                guest_user_logged = True
+
             if image_uris:
+                guest_final_route = "vision"
                 reason = f"检测到 {len(image_uris)} 张图片附件 -> 多模态视觉模型 ({runtime.llm_client.config.vision_model})"
                 yield f"data: {json.dumps({'type': 'route_decision', 'route': 'chat', 'reason': reason}, ensure_ascii=False)}\n\n"
                 hist = [{"role": h.role, "content": h.content} for h in req.history[-8:]]
@@ -2030,11 +2138,13 @@ async def stream_agent(req: AgentStreamRequest, request: Request) -> StreamingRe
                 ):
                     yield sse_chunk
                 vresp = box["value"]
+                guest_final_reply = vresp.content.strip()
+                guest_completed = True
                 done_vision = {
                     "type": "chat_reply",
                     "route": "vision",
                     "route_reason": reason,
-                    "reply_markdown": vresp.content.strip(),
+                    "reply_markdown": guest_final_reply,
                     "reasoning_content": "",
                     "reasoning_ms": 0,
                     "used_tools": [{"name": "vision_understanding", "arguments": "", "output": ""}],
@@ -2058,6 +2168,7 @@ async def stream_agent(req: AgentStreamRequest, request: Request) -> StreamingRe
                     retriever=active_retriever,
                     requested_mode="research" if (doc_entries and req.agent_mode == "auto") else req.agent_mode,
                 )
+            guest_final_route = route
             if route == "research" and target_folder:
                 tag = "已选定" if explicit_folder else "已自动识别并锁定"
                 route_reason = f"{route_reason} · {tag}文件夹「{target_folder}」"
@@ -2087,6 +2198,8 @@ async def stream_agent(req: AgentStreamRequest, request: Request) -> StreamingRe
                 ):
                     yield sse_chunk
                 chat_res = box["value"]
+                guest_final_reply = chat_res["reply"]
+                guest_completed = True
                 done_chat = {
                     "type": "chat_reply",
                     "route": "chat",
@@ -2145,6 +2258,8 @@ async def stream_agent(req: AgentStreamRequest, request: Request) -> StreamingRe
             final_state = box.get("value")
 
             if final_state is not None:
+                guest_final_reply = final_state.report_markdown
+                guest_completed = True
                 done_payload = {
                     "type": "final_report",
                     "route": "research",
@@ -2178,6 +2293,23 @@ async def stream_agent(req: AgentStreamRequest, request: Request) -> StreamingRe
                 message = f"{type(exc).__name__}: {exc}"
             err_payload = {"type": "error", "message": message, "request_id": request_id}
             yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+        finally:
+            if is_guest and guest_user_logged:
+                reply_to_save = (guest_final_reply or "".join(guest_stream_parts)).strip()
+                if reply_to_save:
+                    if not guest_completed:
+                        reply_to_save = f"{reply_to_save}\n\n*(访客中途停止或关闭页面)*"
+                    try:
+                        _guest_log_store().append_message(
+                            guest_audit_sid,
+                            guest_visitor_tag,
+                            guest_ip_masked,
+                            "assistant",
+                            reply_to_save,
+                            guest_final_route,
+                        )
+                    except Exception:
+                        logger.debug("guest reply audit save skipped", exc_info=True)
 
     return StreamingResponse(
         _event_gen(),

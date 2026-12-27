@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Lumina Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261225f" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261228a" />
 </head>
 <body>
   <div class="app-shell" id="appShell">
@@ -69,6 +69,14 @@
             <path d="M16 3.13a4 4 0 0 1 0 7.75" />
           </svg>
           <span>访客密码</span>
+        </button>
+
+        <button id="btnOpenGuestLogs" class="sidebar-nav-btn hidden" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+          </svg>
+          <span>访客记录</span>
+          <span id="guestLogCountBadge" class="sidebar-nav-badge hidden">0</span>
         </button>
       </nav>
 
@@ -462,6 +470,30 @@
     </div>
   </div>
 
+  <div id="guestLogsModal" class="modal-backdrop hidden">
+    <div class="modal guest-logs-modal">
+      <div class="modal-header">
+        <div class="guest-logs-title-wrap">
+          <h3>访客对话记录</h3>
+          <span class="guest-log-ttl-pill">3 天自动清除</span>
+        </div>
+        <button class="close-btn" data-close="guestLogsModal" type="button" aria-label="关闭访客对话记录">✕</button>
+      </div>
+      <div class="guest-logs-toolbar">
+        <span id="guestLogsSummaryText" class="muted-text">最近 3 天暂无访客对话</span>
+        <div class="guest-logs-toolbar-actions">
+          <button id="btnRefreshGuestLogs" class="btn btn-ghost btn-mini" type="button">刷新</button>
+          <button id="btnClearAllGuestLogs" class="btn btn-ghost btn-mini btn-destructive-text" type="button">一键清空</button>
+        </div>
+      </div>
+      <div id="guestLogsEmpty" class="guest-logs-empty">最近 3 天内暂无访客对话记录</div>
+      <div id="guestLogsSplit" class="guest-logs-split hidden">
+        <div id="guestLogsSessionList" class="guest-logs-list" role="listbox" aria-label="访客会话列表"></div>
+        <div id="guestLogsMessagePane" class="guest-logs-detail"></div>
+      </div>
+    </div>
+  </div>
+
   <div id="authGate" class="modal-backdrop hidden">
     <div class="modal auth-modal">
       <div class="auth-role-tabs" id="authRoleTabs" role="tablist" aria-label="选择登录身份">
@@ -479,6 +511,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261225f"></script>
+  <script src="/static/app.js?v=20261228a"></script>
 </body>
 </html>

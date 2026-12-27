@@ -605,3 +605,262 @@ class AppSettingsStore:
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM app_settings WHERE key = ?", (key,))
 
+
+class GuestLogStore:
+    """管理员专享的访客对话审计归档（默认保留 3 天自动过期清除，支持一键手动清空，与管理员会话物理分表）."""
+
+    DEFAULT_RETENTION_DAYS = 3
+
+    def __init__(
+        self,
+        db_path: Path,
+        retention_days: int = DEFAULT_RETENTION_DAYS,
+        max_sessions: int = 150,
+        max_messages_per_session: int = 80,
+    ) -> None:
+        self.db_path = Path(db_path)
+        self.retention_days = max(1, int(retention_days))
+        self.retention_ms = self.retention_days * 24 * 3600 * 1000
+        self.max_sessions = max(10, int(max_sessions))
+        self.max_messages_per_session = max(10, int(max_messages_per_session))
+        self._lock = threading.RLock()
+        self._initialized = False
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON;")
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    def ensure_schema(self) -> None:
+        if self._initialized and self.db_path.is_file():
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA synchronous = NORMAL;")
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS guest_sessions (
+                    id TEXT PRIMARY KEY,
+                    visitor_tag TEXT NOT NULL,
+                    ip_masked TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS guest_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guest_session_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    route TEXT NOT NULL DEFAULT 'chat',
+                    created_at INTEGER NOT NULL,
+                    FOREIGN KEY (guest_session_id) REFERENCES guest_sessions(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_guest_sessions_updated
+                    ON guest_sessions(updated_at DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_guest_messages_sid
+                    ON guest_messages(guest_session_id, id ASC);
+                """
+            )
+            self._initialized = True
+
+    def _purge_expired_locked(self, conn: sqlite3.Connection, now_ms: int) -> int:
+        cutoff = now_ms - self.retention_ms
+        conn.execute("DELETE FROM guest_messages WHERE created_at < ?", (cutoff,))
+        cur = conn.execute(
+            """
+            DELETE FROM guest_sessions
+            WHERE updated_at < ?
+               OR id NOT IN (SELECT DISTINCT guest_session_id FROM guest_messages)
+            """,
+            (cutoff,),
+        )
+        return int(cur.rowcount or 0)
+
+    def purge_expired(self, now_ms: int | None = None) -> int:
+        """自动清除超过 3 天（retention_ms）的历史访客对话."""
+        self.ensure_schema()
+        ts = now_ms if now_ms is not None else _now_ms()
+        with self._lock, self._connect() as conn:
+            return self._purge_expired_locked(conn, ts)
+
+    def append_message(
+        self,
+        guest_session_id: str,
+        visitor_tag: str,
+        ip_masked: str,
+        role: str,
+        content: str,
+        route: str = "chat",
+        now_ms: int | None = None,
+    ) -> None:
+        sid = (guest_session_id or "").strip()[:120]
+        clean_text = (content or "").strip()[:30000]
+        if not sid or not clean_text:
+            return
+
+        self.ensure_schema()
+        ts = now_ms if now_ms is not None else _now_ms()
+        norm_role = "user" if role == "user" else "assistant"
+        safe_tag = (visitor_tag or "访客").strip()[:32]
+        safe_ip = (ip_masked or "").strip()[:40]
+        safe_route = (route or "chat").strip()[:24]
+
+        with self._lock, self._connect() as conn:
+            self._purge_expired_locked(conn, ts)
+            existing = conn.execute(
+                "SELECT title, created_at FROM guest_sessions WHERE id = ?",
+                (sid,),
+            ).fetchone()
+
+            if existing is None:
+                derived_title = " ".join(clean_text.split()).strip()[:28] or "访客对话"
+                conn.execute(
+                    """
+                    INSERT INTO guest_sessions (id, visitor_tag, ip_masked, title, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (sid, safe_tag, safe_ip, derived_title, ts, ts),
+                )
+            else:
+                new_title = existing["title"]
+                if (not new_title or new_title == "访客对话") and norm_role == "user":
+                    new_title = " ".join(clean_text.split()).strip()[:28] or "访客对话"
+                conn.execute(
+                    """
+                    UPDATE guest_sessions
+                    SET title = ?, updated_at = ?, ip_masked = CASE WHEN ? != '' THEN ? ELSE ip_masked END
+                    WHERE id = ?
+                    """,
+                    (new_title, ts, safe_ip, safe_ip, sid),
+                )
+
+            conn.execute(
+                """
+                INSERT INTO guest_messages (guest_session_id, role, content, route, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (sid, norm_role, clean_text, safe_route, ts),
+            )
+
+            # 限制单个访客会话的最大消息数与总会话数，防止恶意刷屏撑爆轻量服务器磁盘
+            conn.execute(
+                """
+                DELETE FROM guest_messages
+                WHERE guest_session_id = ?
+                  AND id NOT IN (
+                      SELECT id FROM guest_messages
+                      WHERE guest_session_id = ?
+                      ORDER BY id DESC
+                      LIMIT ?
+                  )
+                """,
+                (sid, sid, self.max_messages_per_session),
+            )
+            conn.execute(
+                """
+                DELETE FROM guest_sessions
+                WHERE id NOT IN (
+                    SELECT id FROM guest_sessions ORDER BY updated_at DESC LIMIT ?
+                )
+                """,
+                (self.max_sessions,),
+            )
+
+    def count_sessions(self, now_ms: int | None = None) -> int:
+        self.ensure_schema()
+        ts = now_ms if now_ms is not None else _now_ms()
+        with self._lock, self._connect() as conn:
+            self._purge_expired_locked(conn, ts)
+            row = conn.execute("SELECT COUNT(*) FROM guest_sessions").fetchone()
+            return int(row[0] or 0) if row is not None else 0
+
+    def list_sessions(self, limit: int = 100, now_ms: int | None = None) -> list[dict[str, Any]]:
+        self.ensure_schema()
+        ts = now_ms if now_ms is not None else _now_ms()
+        cap = max(1, min(int(limit or 100), self.max_sessions))
+        with self._lock, self._connect() as conn:
+            self._purge_expired_locked(conn, ts)
+            rows = conn.execute(
+                """
+                SELECT id, visitor_tag, ip_masked, title, created_at, updated_at
+                FROM guest_sessions
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (cap,),
+            ).fetchall()
+            if not rows:
+                return []
+
+            sids = [r["id"] for r in rows]
+            placeholders = ",".join("?" for _ in sids)
+            msg_rows = conn.execute(
+                f"""
+                SELECT id, guest_session_id, role, content, route, created_at
+                FROM guest_messages
+                WHERE guest_session_id IN ({placeholders})
+                ORDER BY guest_session_id, id ASC
+                """,
+                sids,
+            ).fetchall()
+
+            msgs_by_sid: dict[str, list[dict[str, Any]]] = {sid: [] for sid in sids}
+            for mr in msg_rows:
+                msgs_by_sid[mr["guest_session_id"]].append(
+                    {
+                        "id": int(mr["id"]),
+                        "role": mr["role"],
+                        "content": mr["content"],
+                        "route": mr["route"] or "chat",
+                        "createdAt": int(mr["created_at"]),
+                    }
+                )
+
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                sid = r["id"]
+                msgs = msgs_by_sid.get(sid, [])
+                updated_at = int(r["updated_at"])
+                out.append(
+                    {
+                        "id": sid,
+                        "visitorTag": r["visitor_tag"],
+                        "ipMasked": r["ip_masked"] or "",
+                        "title": r["title"],
+                        "createdAt": int(r["created_at"]),
+                        "updatedAt": updated_at,
+                        "expiresAt": updated_at + self.retention_ms,
+                        "messageCount": len(msgs),
+                        "messages": msgs,
+                    }
+                )
+            return out
+
+    def delete_session(self, guest_session_id: str) -> bool:
+        self.ensure_schema()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM guest_sessions WHERE id = ?", ((guest_session_id or "").strip(),))
+            return bool(cur.rowcount and cur.rowcount > 0)
+
+    def clear_all(self) -> int:
+        """手动一键清空全部访客对话记录."""
+        self.ensure_schema()
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) FROM guest_sessions").fetchone()
+            count = int(row[0] or 0) if row is not None else 0
+            conn.execute("DELETE FROM guest_messages")
+            conn.execute("DELETE FROM guest_sessions")
+            return count
+
+

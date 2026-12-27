@@ -1315,6 +1315,7 @@ function applyRoleUI(role) {
 
   const elIngestNav = document.getElementById("btnOpenIngest");
   const elGuestNav = document.getElementById("btnOpenGuestConfig");
+  const elGuestLogsNav = document.getElementById("btnOpenGuestLogs");
   const elFolderHead = document.getElementById("sidebarFolderHead");
   const elHistoryHead = document.getElementById("sidebarHistoryHead");
   const elSearchBtn = document.getElementById("btnSearchSessions");
@@ -1323,6 +1324,7 @@ function applyRoleUI(role) {
   if (elIngestNav) elIngestNav.classList.toggle("hidden", isGuest);
   if (elBtnComposerKb) elBtnComposerKb.classList.toggle("hidden", isGuest);
   if (elGuestNav) elGuestNav.classList.toggle("hidden", isGuest);
+  if (elGuestLogsNav) elGuestLogsNav.classList.toggle("hidden", isGuest);
   if (elFolderHead) elFolderHead.classList.toggle("hidden", isGuest);
   if (elSidebarFolderList) elSidebarFolderList.classList.toggle("hidden", isGuest);
   if (elHistoryHead) elHistoryHead.classList.toggle("hidden", isGuest);
@@ -1372,6 +1374,7 @@ async function refreshStatus() {
         ? "当前状态：✅ 访客通道已开启。访客仅能使用隔离临时页面，无法查看管理员知识库与聊天记录。"
         : "当前状态：⚪ 访客通道未开启。设置下方访客密码后，访客即可在登录页选择「访客」进入。";
     }
+    syncGuestLogBadge(isGuestRole() ? 0 : Number(data.guest_log_count || 0));
     if (!isGuestRole() && !cloudSyncReady) {
       cloudSyncReady = true;
       await syncCloudSessions({ reloadActive: true });
@@ -1712,6 +1715,7 @@ async function runAgentRequest({
       signal: abortCtrl.signal,
       body: JSON.stringify({
         query: apiQuery,
+        session_id: targetSessionId || "",
         agent_mode: forceMode,
         retrieval_mode: "hybrid",
         report_style: currentReportStyle,
@@ -3367,6 +3371,173 @@ if (elBtnOpenGuestConfig) {
   elBtnOpenGuestConfig.addEventListener("click", () => {
     if (!isGuestRole()) {
       document.getElementById("guestModal").classList.remove("hidden");
+    }
+  });
+}
+
+let guestLogsCache = [];
+let selectedGuestLogId = "";
+
+function syncGuestLogBadge(count) {
+  const badge = document.getElementById("guestLogCountBadge");
+  if (!badge) return;
+  const n = Math.max(0, Number(count) || 0);
+  badge.textContent = String(n);
+  badge.classList.toggle("hidden", isGuestRole() || n === 0);
+}
+
+function formatGuestLogTime(tsMs) {
+  if (!tsMs) return "";
+  const d = new Date(Number(tsMs));
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (v) => String(v).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function formatGuestExpireRemain(expiresAtMs) {
+  const diffMs = Number(expiresAtMs || 0) - Date.now();
+  if (diffMs <= 0) return "即将自动清除";
+  const totalHours = Math.ceil(diffMs / 3600000);
+  if (totalHours >= 24) {
+    const days = Math.floor(totalHours / 24);
+    const hours = totalHours % 24;
+    return hours > 0 ? `${days}天${hours}小时后自动清除` : `${days}天后自动清除`;
+  }
+  return `${totalHours}小时后自动清除`;
+}
+
+function renderGuestLogsModal() {
+  const emptyEl = document.getElementById("guestLogsEmpty");
+  const splitEl = document.getElementById("guestLogsSplit");
+  const listEl = document.getElementById("guestLogsSessionList");
+  const paneEl = document.getElementById("guestLogsMessagePane");
+  const sumEl = document.getElementById("guestLogsSummaryText");
+  const clearBtn = document.getElementById("btnClearAllGuestLogs");
+
+  syncGuestLogBadge(guestLogsCache.length);
+  if (clearBtn) clearBtn.disabled = guestLogsCache.length === 0;
+
+  if (!guestLogsCache.length) {
+    if (sumEl) sumEl.textContent = "最近 3 天暂无访客对话";
+    if (emptyEl) emptyEl.classList.remove("hidden");
+    if (splitEl) splitEl.classList.add("hidden");
+    if (listEl) listEl.innerHTML = "";
+    if (paneEl) paneEl.innerHTML = "";
+    return;
+  }
+
+  const totalMsgs = guestLogsCache.reduce((acc, s) => acc + (Array.isArray(s.messages) ? s.messages.length : 0), 0);
+  if (sumEl) sumEl.textContent = `最近 3 天共 ${guestLogsCache.length} 段访客会话（${totalMsgs} 条消息）`;
+  if (emptyEl) emptyEl.classList.add("hidden");
+  if (splitEl) splitEl.classList.remove("hidden");
+
+  if (!selectedGuestLogId || !guestLogsCache.some((s) => s.id === selectedGuestLogId)) {
+    selectedGuestLogId = guestLogsCache[0].id;
+  }
+
+  if (listEl) {
+    listEl.innerHTML = guestLogsCache
+      .map((s) => {
+        const activeCls = s.id === selectedGuestLogId ? " active" : "";
+        const ipPart = s.ipMasked ? ` · ${s.ipMasked}` : "";
+        return `
+          <div class="guest-log-item${activeCls}" data-guest-sid="${escapeHtml(s.id)}" role="option" aria-selected="${s.id === selectedGuestLogId ? "true" : "false"}">
+            <div class="guest-log-item-title">${escapeHtml(s.title || "访客对话")}</div>
+            <div class="guest-log-item-meta">${escapeHtml(s.visitorTag || "访客")}${escapeHtml(ipPart)} · ${escapeHtml(formatGuestLogTime(s.updatedAt))}</div>
+            <button class="guest-log-item-del" type="button" data-del-guest-sid="${escapeHtml(s.id)}" title="删除此条记录" aria-label="删除此条记录">✕</button>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  const activeSession = guestLogsCache.find((s) => s.id === selectedGuestLogId) || guestLogsCache[0];
+  if (paneEl && activeSession) {
+    const ipPart = activeSession.ipMasked ? ` (${activeSession.ipMasked})` : "";
+    const msgs = Array.isArray(activeSession.messages) ? activeSession.messages : [];
+    const headHtml = `
+      <div class="guest-detail-head">
+        <span><strong>${escapeHtml(activeSession.visitorTag || "访客")}</strong>${escapeHtml(ipPart)} · 开始于 ${escapeHtml(formatGuestLogTime(activeSession.createdAt))}</span>
+        <span>${escapeHtml(formatGuestExpireRemain(activeSession.expiresAt))}</span>
+      </div>
+    `;
+    const bodyHtml = msgs
+      .map((m) => {
+        const isUser = m.role === "user";
+        const who = isUser ? (activeSession.visitorTag || "访客") : "Lumina 回复";
+        return `
+          <div class="guest-msg-card ${isUser ? "role-user" : "role-assistant"}">
+            <div class="guest-msg-head">
+              <span>${escapeHtml(who)}</span>
+              <span>${escapeHtml(formatGuestLogTime(m.createdAt))}</span>
+            </div>
+            <div class="guest-msg-body">${escapeHtml(m.content || "")}</div>
+          </div>
+        `;
+      })
+      .join("");
+    paneEl.innerHTML = headHtml + bodyHtml;
+  }
+}
+
+async function loadGuestLogs() {
+  if (isGuestRole()) return;
+  try {
+    const res = await apiFetch("/api/guest-logs");
+    if (!res.ok) return;
+    const data = await res.json();
+    guestLogsCache = Array.isArray(data.sessions) ? data.sessions : [];
+    renderGuestLogsModal();
+  } catch (_) {}
+}
+
+const elBtnOpenGuestLogs = document.getElementById("btnOpenGuestLogs");
+if (elBtnOpenGuestLogs) {
+  elBtnOpenGuestLogs.addEventListener("click", async () => {
+    if (isGuestRole()) return;
+    document.getElementById("guestLogsModal")?.classList.remove("hidden");
+    await loadGuestLogs();
+  });
+}
+
+const elBtnRefreshGuestLogs = document.getElementById("btnRefreshGuestLogs");
+if (elBtnRefreshGuestLogs) {
+  elBtnRefreshGuestLogs.addEventListener("click", loadGuestLogs);
+}
+
+const elBtnClearAllGuestLogs = document.getElementById("btnClearAllGuestLogs");
+if (elBtnClearAllGuestLogs) {
+  elBtnClearAllGuestLogs.addEventListener("click", async () => {
+    if (!guestLogsCache.length) return;
+    if (!confirm(`确定一键清空全部 ${guestLogsCache.length} 段访客对话记录吗？`)) return;
+    const res = await apiFetch("/api/guest-logs", { method: "DELETE" });
+    if (res.ok) {
+      guestLogsCache = [];
+      selectedGuestLogId = "";
+      renderGuestLogsModal();
+    }
+  });
+}
+
+const elGuestLogsSessionList = document.getElementById("guestLogsSessionList");
+if (elGuestLogsSessionList) {
+  elGuestLogsSessionList.addEventListener("click", async (e) => {
+    const delBtn = e.target.closest("[data-del-guest-sid]");
+    if (delBtn) {
+      e.stopPropagation();
+      const sid = delBtn.getAttribute("data-del-guest-sid");
+      if (!sid) return;
+      const res = await apiFetch(`/api/guest-logs/${encodeURIComponent(sid)}`, { method: "DELETE" });
+      if (res.ok) {
+        guestLogsCache = guestLogsCache.filter((s) => s.id !== sid);
+        renderGuestLogsModal();
+      }
+      return;
+    }
+    const item = e.target.closest("[data-guest-sid]");
+    if (item) {
+      selectedGuestLogId = item.getAttribute("data-guest-sid") || "";
+      renderGuestLogsModal();
     }
   });
 }
