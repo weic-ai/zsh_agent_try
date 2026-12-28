@@ -4436,6 +4436,12 @@ function renderGuestLogsModal() {
 
 async function loadGuestLogs() {
   if (!isSuperAdminRole()) return;
+  if (!userChatLogsCache.length && !guestLogsCache.length) {
+    const sumEl = document.getElementById("guestLogsSummaryText");
+    const emptyEl = document.getElementById("guestLogsEmpty");
+    if (sumEl) sumEl.textContent = "加载中…";
+    if (emptyEl) emptyEl.textContent = "正在加载对话记录…";
+  }
   try {
     const res = await apiFetch("/api/guest-logs");
     if (!res.ok) return;
