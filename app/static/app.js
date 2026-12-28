@@ -3568,6 +3568,7 @@ function syncAuthRoleUI() {
   const userInp = document.getElementById("authUsernameInput");
   const pwdInp = document.getElementById("authTokenInput");
   const inviteWrap = document.getElementById("authInviteWrap");
+  const inviteInp = document.getElementById("authInviteInput");
   const btn = document.getElementById("btnAuthLogin");
 
   document.querySelectorAll("#authRoleTabs .auth-role-tab").forEach((tab) => {
@@ -3580,12 +3581,12 @@ function syncAuthRoleUI() {
     if (userWrap) userWrap.classList.add("hidden");
     if (inviteWrap) inviteWrap.classList.add("hidden");
     if (pwdInp) {
-      pwdInp.placeholder = "输入临时访客口令";
+      pwdInp.placeholder = "访客密码";
       pwdInp.autocomplete = "current-password";
     }
-    if (btn) btn.textContent = "以临时访客进入";
+    if (btn) btn.textContent = "进入";
     if (!authConfigState.guest_configured) {
-      setAuthGateError("管理员尚未开启临时访客通道");
+      setAuthGateError("暂未开启访客通道");
       if (btn) btn.disabled = true;
     } else {
       setAuthGateError("");
@@ -3594,14 +3595,15 @@ function syncAuthRoleUI() {
   } else if (authGateSelectedRole === "register") {
     if (userWrap) userWrap.classList.remove("hidden");
     if (inviteWrap) inviteWrap.classList.remove("hidden");
-    if (userInp) userInp.placeholder = "设置用户名（2~24位字母/数字/中文）";
+    if (userInp) userInp.placeholder = "用户名";
     if (pwdInp) {
-      pwdInp.placeholder = "设置登录密码（至少 6 位）";
+      pwdInp.placeholder = "密码";
       pwdInp.autocomplete = "new-password";
     }
-    if (btn) btn.textContent = "注册并进入";
+    if (inviteInp) inviteInp.placeholder = "邀请码";
+    if (btn) btn.textContent = "注册";
     if (authConfigState.registration_enabled === false) {
-      setAuthGateError("管理员已暂停新用户注册");
+      setAuthGateError("暂未开放新用户注册");
       if (btn) btn.disabled = true;
     } else {
       setAuthGateError("");
@@ -3610,9 +3612,9 @@ function syncAuthRoleUI() {
   } else {
     if (userWrap) userWrap.classList.remove("hidden");
     if (inviteWrap) inviteWrap.classList.add("hidden");
-    if (userInp) userInp.placeholder = "用户名（平台超管填 admin）";
+    if (userInp) userInp.placeholder = "用户名";
     if (pwdInp) {
-      pwdInp.placeholder = "输入密码";
+      pwdInp.placeholder = "密码";
       pwdInp.autocomplete = "current-password";
     }
     if (btn) btn.textContent = "登录";

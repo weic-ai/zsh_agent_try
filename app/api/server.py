@@ -1175,7 +1175,7 @@ async def auth_login(req: AuthLoginRequest, request: Request) -> Response:
             return response
         if not raw_user:
             await asyncio.sleep(0.35)
-            raise HTTPException(status_code=401, detail="请输入用户名，或输入正确的平台管理员密码")
+            raise HTTPException(status_code=401, detail="用户名或密码错误")
 
     # 2. 注册用户认证（个人用户 / 企业成员 / 企业管理员）
     try:
