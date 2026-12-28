@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Lumina Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261228c" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261228d" />
 </head>
 <body>
   <div class="app-shell" id="appShell">
@@ -50,10 +50,32 @@
             <rect x="3" y="14" width="7" height="7" rx="1.5" />
             <rect x="14" y="14" width="7" height="7" rx="1.5" />
           </svg>
-          <span>知识库</span>
+          <span id="navIngestLabel">知识库</span>
         </button>
 
-        <button id="btnOpenKey" class="sidebar-nav-btn" type="button">
+        <button id="btnOpenUserOrgAdmin" class="sidebar-nav-btn hidden" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 21h18" />
+            <path d="M5 21V7l8-4v18" />
+            <path d="M19 21V11l-6-4" />
+            <path d="M9 9v.01" />
+            <path d="M9 13v.01" />
+            <path d="M9 17v.01" />
+          </svg>
+          <span>用户与企业</span>
+        </button>
+
+        <button id="btnOpenOrgTeam" class="sidebar-nav-btn hidden" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+            <circle cx="9" cy="7" r="4" />
+            <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
+            <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+          </svg>
+          <span>企业成员</span>
+        </button>
+
+        <button id="btnOpenKey" class="sidebar-nav-btn hidden" type="button">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="3" />
             <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
@@ -116,6 +138,8 @@
           </div>
         </div>
         <div class="topbar-actions">
+          <select id="topKbScopeSelect" class="top-scope-select hidden" title="切换超管当前检索与查看的知识库空间" aria-label="切换知识库空间"></select>
+          <span id="userIdentityBadge" class="status-pill hidden"></span>
           <span id="memoryTag" class="status-pill hidden">记忆 0 轮</span>
           <div id="engineBadge" class="status-pill">连接中…</div>
           <button id="btnLock" class="btn btn-toolbar hidden" type="button">退出</button>
@@ -318,13 +342,17 @@
   <div id="ingestModal" class="modal-backdrop hidden">
     <div class="modal">
       <div class="modal-header">
-        <h3>文档管理</h3>
+        <h3 id="ingestModalTitle">文档管理</h3>
         <button class="close-btn" data-close="ingestModal" type="button" aria-label="关闭文档管理">✕</button>
       </div>
-      <p class="modal-tip">支持查看内容、重命名、新建文件夹及勾选多条资料一键划入同一文件夹。</p>
+      <div id="kbScopeBar" class="kb-scope-bar hidden">
+        <span class="kb-scope-label">当前查看知识库：</span>
+        <select id="kbScopeSelect" class="kb-scope-select"></select>
+      </div>
+      <p id="ingestModalTip" class="modal-tip">支持查看内容、重命名、新建文件夹及勾选多条资料一键划入同一文件夹。</p>
       <div class="folder-bar">
         <div id="folderTabs" class="folder-tabs"></div>
-        <button id="btnNewFolder" class="btn btn-ghost btn-mini" type="button">＋ 新建文件夹</button>
+        <button id="btnNewFolder" class="btn btn-ghost btn-mini kb-write-only" type="button">＋ 新建文件夹</button>
       </div>
       <div id="batchFolderBar" class="batch-folder-bar hidden">
         <span id="batchSelectedCount" class="muted-text">已选 0 项</span>
@@ -335,34 +363,36 @@
       <datalist id="folderDatalist"></datalist>
       <div class="doc-list-head">
         <label class="select-all-label">
-          <input id="chkSelectAllDocs" type="checkbox" />
+          <input id="chkSelectAllDocs" class="kb-write-only" type="checkbox" />
           <span>当前文档 <span id="docListCount" class="count-tag">0</span></span>
         </label>
         <div class="header-right">
           <button id="btnRenameActiveFolder" class="btn btn-ghost btn-mini hidden" type="button">重命名文件夹</button>
           <button id="btnDeleteActiveFolder" class="btn btn-ghost btn-mini btn-destructive-text hidden" type="button">删除此文件夹</button>
-          <button id="btnClearAllDocs" class="btn btn-ghost btn-mini btn-destructive-text" type="button">清空全部</button>
+          <button id="btnClearAllDocs" class="btn btn-ghost btn-mini btn-destructive-text kb-write-only" type="button">清空全部</button>
           <button id="btnRefreshDocs" class="btn btn-ghost btn-mini" type="button">刷新</button>
         </div>
       </div>
       <div id="uploadList" class="upload-list">
         <div class="empty-small">加载中…</div>
       </div>
-      <div class="doc-file-upload-row">
-        <input id="modalFileInput" type="file" multiple class="hidden"
-          accept=".png,.jpg,.jpeg,.webp,.gif,.bmp,.pdf,.docx,.pptx,.xlsx,.txt,.md,.markdown,.py,.cpp,.c,.h,.java,.js,.json,.csv,.log" />
-        <button id="btnModalUploadFile" class="btn btn-primary btn-mini" type="button">📁 上传本地文件入库 (PDF / Word / PPT / Excel / TXT / 图片)</button>
-        <span id="modalUploadHint" class="muted-text">支持多选，直接入库不触发对话</span>
-      </div>
-      <label class="field-label">或粘贴 Markdown 文本入库</label>
-      <input id="docTitleInput" type="text" placeholder="文档标题" />
-      <label class="field-label">所属文件夹</label>
-      <input id="docCatInput" type="text" list="folderDatalist" value="未分类" placeholder="输入或选择文件夹名" />
-      <label class="field-label">正文</label>
-      <textarea id="docBodyInput" rows="7" placeholder="粘贴 Markdown 内容…"></textarea>
-      <div class="modal-footer">
-        <button class="btn btn-ghost" data-close="ingestModal" type="button">取消</button>
-        <button id="btnSubmitDoc" class="btn btn-primary" type="button">导入并重建索引</button>
+      <div id="kbWriteUploadSection" class="kb-write-section">
+        <div class="doc-file-upload-row">
+          <input id="modalFileInput" type="file" multiple class="hidden"
+            accept=".png,.jpg,.jpeg,.webp,.gif,.bmp,.pdf,.docx,.pptx,.xlsx,.txt,.md,.markdown,.py,.cpp,.c,.h,.java,.js,.json,.csv,.log" />
+          <button id="btnModalUploadFile" class="btn btn-primary btn-mini" type="button">📁 上传本地文件入库 (PDF / Word / PPT / Excel / TXT / 图片)</button>
+          <span id="modalUploadHint" class="muted-text">支持多选，直接入库不触发对话</span>
+        </div>
+        <label class="field-label">或粘贴 Markdown 文本入库</label>
+        <input id="docTitleInput" type="text" placeholder="文档标题" />
+        <label class="field-label">所属文件夹</label>
+        <input id="docCatInput" type="text" list="folderDatalist" value="未分类" placeholder="输入或选择文件夹名" />
+        <label class="field-label">正文</label>
+        <textarea id="docBodyInput" rows="6" placeholder="粘贴 Markdown 内容…"></textarea>
+        <div class="modal-footer">
+          <button class="btn btn-ghost" data-close="ingestModal" type="button">关闭</button>
+          <button id="btnSubmitDoc" class="btn btn-primary" type="button">导入并重建索引</button>
+        </div>
       </div>
     </div>
   </div>
@@ -494,16 +524,91 @@
     </div>
   </div>
 
+  <div id="adminManageModal" class="modal-backdrop hidden">
+    <div class="modal admin-manage-modal">
+      <div class="modal-header">
+        <h3>用户与企业空间管理</h3>
+        <button class="close-btn" data-close="adminManageModal" type="button" aria-label="关闭用户与企业管理">✕</button>
+      </div>
+      <div class="auth-role-tabs admin-manage-tabs" id="adminManageTabs" role="tablist">
+        <button class="auth-role-tab active" data-admin-tab="orgs" type="button" role="tab">企业与邀请码</button>
+        <button class="auth-role-tab" data-admin-tab="users" type="button" role="tab">已注册用户 <span id="adminUserCountTag" class="count-tag">0</span></button>
+      </div>
+
+      <div id="adminPaneOrgs" class="admin-manage-pane">
+        <div class="admin-reg-card">
+          <div class="admin-reg-row">
+            <label class="admin-switch-label">
+              <input id="chkAdminRegEnabled" type="checkbox" checked />
+              <span>允许新用户凭邀请码注册</span>
+            </label>
+            <div class="admin-quota-inline">
+              <span class="muted-text">新用户每日限额</span>
+              <select id="selAdminDefaultQuota">
+                <option value="40">40 条/天</option>
+                <option value="80" selected>80 条/天</option>
+                <option value="200">200 条/天</option>
+                <option value="500">500 条/天</option>
+              </select>
+            </div>
+          </div>
+          <div class="admin-code-row">
+            <span class="admin-code-label">👤 个人用户邀请码（无知识库权限）：</span>
+            <code id="txtPersonalInviteCode" class="invite-code-pill">加载中…</code>
+            <button id="btnCopyPersonalCode" class="btn btn-ghost btn-mini" type="button">复制</button>
+            <button id="btnRotatePersonalCode" class="btn btn-ghost btn-mini" type="button">刷新</button>
+          </div>
+        </div>
+
+        <div class="admin-new-org-bar">
+          <input id="newOrgNameInput" type="text" placeholder="输入新企业/团队名称（如：人工智能实验室）" />
+          <button id="btnCreateOrg" class="btn btn-primary btn-mini" type="button">＋ 新建企业空间</button>
+        </div>
+
+        <div id="adminOrgList" class="admin-scroll-list"></div>
+      </div>
+
+      <div id="adminPaneUsers" class="admin-manage-pane hidden">
+        <div id="adminUserList" class="admin-scroll-list admin-user-scroll"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="orgTeamModal" class="modal-backdrop hidden">
+    <div class="modal org-team-modal">
+      <div class="modal-header">
+        <h3 id="orgTeamTitle">企业成员管理</h3>
+        <button class="close-btn" data-close="orgTeamModal" type="button" aria-label="关闭企业成员">✕</button>
+      </div>
+      <div class="admin-reg-card">
+        <div class="admin-code-row">
+          <span class="admin-code-label">🏢 本企业成员邀请码（只读共享知识库）：</span>
+          <code id="txtOrgMemberInvite" class="invite-code-pill">--</code>
+          <button id="btnCopyOrgMemberInvite" class="btn btn-ghost btn-mini" type="button">复制</button>
+        </div>
+        <div id="orgTeamMetaText" class="muted-text"></div>
+      </div>
+      <div id="orgTeamMemberList" class="admin-scroll-list"></div>
+    </div>
+  </div>
+
   <div id="authGate" class="modal-backdrop hidden">
     <div class="modal auth-modal">
-      <div class="auth-role-tabs" id="authRoleTabs" role="tablist" aria-label="选择登录身份">
-        <button class="auth-role-tab active" data-auth-role="admin" type="button" role="tab" aria-selected="true">管理员</button>
-        <button class="auth-role-tab" data-auth-role="guest" type="button" role="tab" aria-selected="false">访客</button>
+      <div class="auth-role-tabs auth-tabs-3" id="authRoleTabs" role="tablist" aria-label="选择登录或注册">
+        <button class="auth-role-tab active" data-auth-role="account" type="button" role="tab" aria-selected="true">账号登录</button>
+        <button class="auth-role-tab" data-auth-role="register" type="button" role="tab" aria-selected="false">注册账号</button>
+        <button class="auth-role-tab" data-auth-role="guest" type="button" role="tab" aria-selected="false">临时访客</button>
       </div>
       <p id="authGateMsg" class="modal-tip auth-role-hint hidden"></p>
+      <div id="authUsernameWrap" class="auth-field-wrap">
+        <input id="authUsernameInput" type="text" autocomplete="username" placeholder="用户名（平台超管填 admin）" />
+      </div>
       <div class="pwd-input-wrap">
         <input id="authTokenInput" type="password" autocomplete="current-password" placeholder="输入密码" />
         <button id="btnToggleAuthPwd" class="pwd-eye-btn" type="button" aria-label="显示或隐藏密码">显示</button>
+      </div>
+      <div id="authInviteWrap" class="auth-field-wrap hidden">
+        <input id="authInviteInput" type="text" autocomplete="off" placeholder="输入邀请码（自动识别个人/企业身份）" />
       </div>
       <div class="modal-footer">
         <button id="btnAuthLogin" class="btn btn-primary auth-submit-btn" type="button">登录</button>
@@ -511,6 +616,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261228c"></script>
+  <script src="/static/app.js?v=20261228d"></script>
 </body>
 </html>

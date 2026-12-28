@@ -36,6 +36,7 @@ class ResearchState:
     retrieval_mode: str = "hybrid"  # "hybrid" | "bm25" | "vector"
     report_style: str = "concise"  # "concise"(精简) | "audit"(审计) | "full"(全量)
     folder: str | None = None
+    kb_scope: str | None = "admin_private"
     enable_web_search: bool = False
     enable_thinking: bool = False
     max_iterations: int = 2
@@ -108,11 +109,20 @@ class DeepResearchAgent:
                 lines.append(f"- {role}：{text[:260]}")
         return "\n".join(lines)
 
-    def _scoped_chunks(self, folder: str | None) -> list[DocumentChunk]:
-        """严格按用户选定的 folder 过滤候选分块，绝不跨文件夹越界混入其他资料."""
-        if not folder:
-            return list(self.retriever.chunks)
-        return [ck for ck in self.retriever.chunks if ck.metadata.get("category") == folder]
+    def _scoped_chunks(self, folder: str | None, kb_scope: str | None = "admin_private") -> list[DocumentChunk]:
+        """严格按当前租户 kb_scope 与用户选定的 folder 双重过滤候选分块，绝不跨租户或跨文件夹混入资料."""
+        if not kb_scope:
+            return []
+        out: list[DocumentChunk] = []
+        for ck in self.retriever.chunks:
+            if kb_scope != "__ephemeral__":
+                actual_scope = ck.metadata.get("kb_scope") or "admin_private"
+                if actual_scope != kb_scope:
+                    continue
+            if folder and ck.metadata.get("category") != folder:
+                continue
+            out.append(ck)
+        return out
 
     async def _planner_node(self, state: ResearchState, tracer: TraceCollector | None) -> dict[str, Any]:
         """节点 1：结合多轮上下文指代消解，拆解复合问题为多维度独立子查询."""
@@ -173,37 +183,46 @@ class DeepResearchAgent:
         text_top_k = 15 if is_full else (8 if is_audit else 3)
         img_top_k = 20 if is_full else (8 if is_audit else 4)
 
-        folder_filter = {"category": state.folder} if state.folder else None
+        meta_filter_dict: dict[str, Any] = {}
+        if state.kb_scope and state.kb_scope != "__ephemeral__":
+            meta_filter_dict["kb_scope"] = state.kb_scope
+        if state.folder:
+            meta_filter_dict["category"] = state.folder
+        folder_filter = meta_filter_dict or None
         img_query = " ".join(unique_queries)
 
-        # 一次性批量计算所有唯一查询的稠密向量，将 N+1 次 API 往返压缩为 1 次
-        vec_by_query: dict[str, list[float]] = {}
-        if state.retrieval_mode in ("hybrid", "vector") and self.retriever.chunks:
-            embed_queries = list(dict.fromkeys([*unique_queries, img_query]))
-            batch_vecs = await self.llm.embed(embed_queries, tracer=tracer)
-            vec_by_query = dict(zip(embed_queries, batch_vecs))
+        if not state.kb_scope:
+            text_tasks = [asyncio.sleep(0, result=[]) for _ in unique_queries]
+            img_task = asyncio.sleep(0, result=[])
+        else:
+            # 一次性批量计算所有唯一查询的稠密向量，将 N+1 次 API 往返压缩为 1 次
+            vec_by_query: dict[str, list[float]] = {}
+            if state.retrieval_mode in ("hybrid", "vector") and self.retriever.chunks:
+                embed_queries = list(dict.fromkeys([*unique_queries, img_query]))
+                batch_vecs = await self.llm.embed(embed_queries, tracer=tracer)
+                vec_by_query = dict(zip(embed_queries, batch_vecs))
 
-        text_tasks = [
-            self.retriever.retrieve(
-                query=q,
-                top_k=text_top_k,
+            text_tasks = [
+                self.retriever.retrieve(
+                    query=q,
+                    top_k=text_top_k,
+                    mode=state.retrieval_mode,
+                    modality="text",
+                    metadata_filters=folder_filter,
+                    query_vector=vec_by_query.get(q),
+                    tracer=tracer,
+                )
+                for q in unique_queries
+            ]
+            img_task = self.retriever.retrieve(
+                query=img_query,
+                top_k=img_top_k,
                 mode=state.retrieval_mode,
-                modality="text",
+                modality="image",
                 metadata_filters=folder_filter,
-                query_vector=vec_by_query.get(q),
+                query_vector=vec_by_query.get(img_query),
                 tracer=tracer,
             )
-            for q in unique_queries
-        ]
-        img_task = self.retriever.retrieve(
-            query=img_query,
-            top_k=img_top_k,
-            mode=state.retrieval_mode,
-            modality="image",
-            metadata_filters=folder_filter,
-            query_vector=vec_by_query.get(img_query),
-            tracer=tracer,
-        )
 
         run_web = bool(state.enable_web_search and state.iteration == 1)
         if run_web:
@@ -279,7 +298,7 @@ class DeepResearchAgent:
 
         # 全量模式下：严格在当前 folder 作用域内补齐未命中条目，绝不混入其他文件夹的数据，并记录真实截断数
         if is_full:
-            scoped_chunks = self._scoped_chunks(state.folder)
+            scoped_chunks = self._scoped_chunks(state.folder, state.kb_scope)
             full_text_cap = 30
             full_img_cap = 25
             truncated = 0
@@ -419,7 +438,7 @@ class DeepResearchAgent:
                 return excluded
 
         # 补充当前文件夹内未命中的其余真实文档/图片，确保审计视图能完整反映当前作用域的未命中资产
-        for ck in self._scoped_chunks(state.folder):
+        for ck in self._scoped_chunks(state.folder, state.kb_scope):
             cid = ck.chunk_id
             if cid in selected_text_ids or cid in selected_img_ids or cid in seen:
                 continue
@@ -689,6 +708,7 @@ class DeepResearchAgent:
         retrieval_mode: str = "hybrid",
         report_style: str = "concise",
         folder: str | None = None,
+        kb_scope: str | None = "admin_private",
         enable_web_search: bool = False,
         enable_thinking: bool = False,
         max_iterations: int | None = None,
@@ -706,6 +726,7 @@ class DeepResearchAgent:
             retrieval_mode=retrieval_mode,
             report_style=report_style,
             folder=folder or None,
+            kb_scope=kb_scope,
             enable_web_search=enable_web_search,
             enable_thinking=enable_thinking,
             max_iterations=resolved_iters,
@@ -719,6 +740,7 @@ class DeepResearchAgent:
         retrieval_mode: str = "hybrid",
         report_style: str = "concise",
         folder: str | None = None,
+        kb_scope: str | None = "admin_private",
         enable_web_search: bool = False,
         enable_thinking: bool = False,
         max_iterations: int | None = None,
@@ -738,6 +760,7 @@ class DeepResearchAgent:
             retrieval_mode=retrieval_mode,
             report_style=report_style,
             folder=folder or None,
+            kb_scope=kb_scope,
             enable_web_search=enable_web_search,
             enable_thinking=enable_thinking,
             max_iterations=resolved_iters,

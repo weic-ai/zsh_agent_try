@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import contextvars
 import datetime
 import json
 import math
@@ -30,6 +31,9 @@ from app.tools.registry import ToolRegistry
 from app.tools.web_tools import fetch_url_async, web_search_async, wrap_untrusted_web_text
 
 _URL_DETECT_RE = re.compile(r"https?://[^\s<>\"')\]]+", flags=re.IGNORECASE)
+_CURRENT_KB_SCOPE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "lumina_current_kb_scope", default="admin_private"
+)
 
 # 仅允许安全数学运算的 AST 操作符白名单
 _SAFE_BIN_OPS: dict[type[ast.operator], Any] = {
@@ -161,11 +165,21 @@ def create_daily_assistant_registry(
     if retriever is not None:
         @reg.register()
         async def lookup_local_knowledge(
-            query: Annotated[str, Field(description="需要在本地私有知识库/图库中查询的关键词或编号(如 IMG-U2811)")],
+            query: Annotated[str, Field(description="需要在当前授权知识库/图库中查询的关键词或编号(如 IMG-U2811)")],
             top_k: Annotated[int, Field(description="返回条数", ge=1, le=20)] = 4,
         ) -> list[dict[str, Any]]:
-            """当用户在对话中提到本地知识库文档或已上传图片时，查询匹配的文本与图像描述."""
-            hits = await retriever.retrieve(query=query, top_k=top_k, mode="hybrid", modality=None)
+            """当用户在对话中提到知识库文档或已上传图片时，在当前账号授权的知识库空间内查询匹配的文本与图像描述."""
+            scope = _CURRENT_KB_SCOPE.get()
+            if not scope:
+                return []
+            meta_filters = None if scope == "__ephemeral__" else {"kb_scope": scope}
+            hits = await retriever.retrieve(
+                query=query,
+                top_k=top_k,
+                mode="hybrid",
+                modality=None,
+                metadata_filters=meta_filters,
+            )
             return [
                 {
                     "chunk_id": h.chunk.chunk_id,
@@ -218,14 +232,27 @@ class IntentRouter:
     )
 
     @classmethod
-    def decide_route(cls, query: str, retriever: HybridMultimodalRetriever, requested_mode: str = "auto") -> tuple[str, str]:
-        """返回 (route, reason)，其中 route 为 'chat' 或 'research'."""
+    def decide_route(
+        cls,
+        query: str,
+        retriever: HybridMultimodalRetriever,
+        requested_mode: str = "auto",
+        kb_scope: str | None = "admin_private",
+    ) -> tuple[str, str]:
+        """返回 (route, reason)，其中 route 为 'chat' 或 'research'（严格限定在当前账号授权的 kb_scope 内检测）."""
+        if not kb_scope:
+            return "chat", "当前身份无长期知识库权限 -> 通用对话 Agent"
         if requested_mode == "chat":
             return "chat", "用户手动指定：日常对话 Agent 模式"
         if requested_mode == "research":
             return "research", "用户手动指定：知识库深度研究模式"
 
-        if not retriever.chunks:
+        allowed = (
+            set(range(len(retriever.chunks)))
+            if kb_scope == "__ephemeral__"
+            else retriever._filter_candidates(metadata_filters={"kb_scope": kb_scope})
+        )
+        if not allowed:
             return "chat", "智能路由：当前知识库为空 -> 通用对话 Agent"
 
         if _URL_DETECT_RE.search(query):
@@ -239,12 +266,12 @@ class IntentRouter:
             if kw in q_low:
                 return "research", f"智能路由：识别到知识库调研意图「{kw}」-> StateGraph 深度研究引擎"
 
-        # 检查是否与用户动态导入的私有知识库文档高度命中（BM25 得分检测）
-        bm25_hits = retriever.bm25.search(query, top_k=1)
+        # 仅在当前账号有权访问的 allowed 分块集合内计算 BM25 命中度，杜绝跨租户标题探测泄露
+        bm25_hits = retriever.bm25.search(query, top_k=1, allowed_indices=allowed)
         top_bm25_score = bm25_hits[0][1] if bm25_hits else 0.0
         if top_bm25_score >= 7.5 and not any(ck in q_low for ck in cls._CASUAL_FORCE_HINTS):
             matched_chunk = retriever.chunks[bm25_hits[0][0]]
-            return "research", f"智能路由：高置信命中私有知识库《{matched_chunk.title}》(BM25={top_bm25_score:.1f}) -> StateGraph 深度研究"
+            return "research", f"智能路由：高置信命中知识库《{matched_chunk.title}》(BM25={top_bm25_score:.1f}) -> StateGraph 深度研究"
 
         return "chat", "智能路由：日常问答 / 编程 / 工具辅助 -> 多轮对话 Agent"
 
@@ -279,11 +306,40 @@ class GeneralChatAgent:
         report_style: str = "concise",
         enable_web_search: bool = False,
         enable_thinking: bool = False,
+        kb_scope: str | None = "admin_private",
         on_token: Callable[[str], Any] | None = None,
         on_reasoning: Callable[[str], Any] | None = None,
         tracer: TraceCollector | None = None,
     ) -> dict[str, Any]:
-        """执行一轮带历史记忆、联网搜索/网页抓取工具、深度思考推理链与增量 Token 流式回调的日常对话."""
+        """执行一轮带历史记忆、租户级知识库权限边界、联网搜索/网页抓取工具、深度思考与流式回调的日常对话."""
+        scope_token = _CURRENT_KB_SCOPE.set(kb_scope)
+        try:
+            return await self._chat_turn_scoped(
+                user_message=user_message,
+                history=history,
+                report_style=report_style,
+                enable_web_search=enable_web_search,
+                enable_thinking=enable_thinking,
+                kb_scope=kb_scope,
+                on_token=on_token,
+                on_reasoning=on_reasoning,
+                tracer=tracer,
+            )
+        finally:
+            _CURRENT_KB_SCOPE.reset(scope_token)
+
+    async def _chat_turn_scoped(
+        self,
+        user_message: str,
+        history: list[dict[str, str]] | None,
+        report_style: str,
+        enable_web_search: bool,
+        enable_thinking: bool,
+        kb_scope: str | None,
+        on_token: Callable[[str], Any],
+        on_reasoning: Callable[[str], Any],
+        tracer: TraceCollector | None,
+    ) -> dict[str, Any]:
         trimmed_history = [
             {"role": m["role"], "content": m["content"]}
             for m in (history or [])[-self.max_history_messages :]
@@ -337,6 +393,8 @@ class GeneralChatAgent:
             {"role": "user", "content": user_message},
         ]
         schemas = self.registry.export_schemas()
+        if not kb_scope:
+            schemas = [s for s in schemas if (s.get("function") or {}).get("name") != "lookup_local_knowledge"]
         # 当开启联网且消息不含特定 URL 时，在百炼通道同步开启原生 enable_search 实现约 1 秒首字流式联网回答
         use_native_bailian_search = bool(
             enable_web_search and not has_explicit_url and self.llm.config.provider == "bailian"

@@ -290,7 +290,17 @@ class HybridMultimodalRetriever:
             if modality and chunk.modality != modality:
                 continue
             if metadata_filters:
-                if any(chunk.metadata.get(k) != v for k, v in metadata_filters.items() if v is not None):
+                mismatch = False
+                for k, v in metadata_filters.items():
+                    if v is None:
+                        continue
+                    actual = chunk.metadata.get(k)
+                    if k == "kb_scope" and not actual:
+                        actual = "admin_private"
+                    if actual != v:
+                        mismatch = True
+                        break
+                if mismatch:
                     continue
             allowed.add(idx)
         return allowed

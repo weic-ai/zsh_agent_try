@@ -3360,3 +3360,239 @@ input:focus,
     opacity: 1;
   }
 }
+
+/* ================= Multi-Tenant RBAC, Enterprise & User Management ================= */
+.auth-role-tabs.auth-tabs-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.auth-field-wrap {
+  width: 100%;
+}
+
+.auth-field-wrap input {
+  width: 100%;
+  height: 42px;
+  font-size: 14px;
+}
+
+.top-scope-select {
+  height: 28px;
+  max-width: 175px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--separator, rgba(60, 60, 67, 0.18));
+  background: var(--fill-2, rgba(120, 120, 128, 0.1));
+  color: var(--label, #1d1d1f);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.kb-scope-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 11px;
+  background: rgba(0, 113, 227, 0.07);
+  border: 1px solid rgba(0, 113, 227, 0.18);
+}
+
+.kb-scope-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--accent, #0071e3);
+  white-space: nowrap;
+}
+
+.kb-scope-select {
+  flex: 1 1 auto;
+  height: 32px;
+  font-size: 13px;
+  font-weight: 600;
+  background: #ffffff;
+  border: 1px solid rgba(0, 113, 227, 0.24);
+  border-radius: 8px;
+}
+
+.kb-write-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3, 12px);
+}
+
+.modal.admin-manage-modal {
+  max-width: 780px;
+  width: min(780px, 94vw);
+  max-height: 88vh;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.modal.org-team-modal {
+  max-width: 600px;
+  width: min(600px, 94vw);
+  max-height: 86vh;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.admin-manage-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.admin-reg-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 13px;
+  border-radius: 12px;
+  background: var(--fill-3, rgba(120, 120, 128, 0.07));
+  border: 1px solid var(--separator, rgba(60, 60, 67, 0.12));
+}
+
+.admin-reg-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.admin-switch-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.admin-quota-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.admin-code-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+}
+
+.admin-code-label {
+  color: var(--label-2, rgba(60, 60, 67, 0.78));
+  font-weight: 500;
+}
+
+.invite-code-pill {
+  padding: 3px 9px;
+  border-radius: 7px;
+  background: #ffffff;
+  border: 1px solid rgba(0, 113, 227, 0.24);
+  color: var(--accent, #0071e3);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  user-select: all;
+}
+
+.admin-new-org-bar {
+  display: flex;
+  gap: 8px;
+}
+
+.admin-new-org-bar input {
+  flex: 1 1 auto;
+}
+
+.admin-scroll-list {
+  max-height: 44vh;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  display: block;
+  padding-right: 4px;
+}
+
+.admin-scroll-list.admin-user-scroll {
+  height: 52vh;
+  max-height: 490px;
+}
+
+.admin-org-card,
+.admin-user-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 9px;
+  padding: 11px 13px;
+  border-radius: 12px;
+  background: #ffffff;
+  border: 1px solid var(--separator, rgba(60, 60, 67, 0.14));
+}
+
+.admin-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.admin-card-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--label, #1d1d1f);
+}
+
+.admin-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.role-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: var(--fill-2, rgba(120, 120, 128, 0.12));
+  color: var(--label-2, rgba(60, 60, 67, 0.8));
+}
+
+.role-pill.org-admin {
+  background: rgba(0, 113, 227, 0.12);
+  color: #0071e3;
+}
+
+.role-pill.org-member {
+  background: rgba(52, 199, 89, 0.14);
+  color: #1f8b3b;
+}
+
+.role-pill.disabled-tag {
+  background: rgba(255, 59, 48, 0.13);
+  color: #d70015;
+}
+
+@media (max-width: 720px) {
+  .top-scope-select {
+    max-width: 120px;
+  }
+
+  .admin-new-org-bar {
+    flex-direction: column;
+  }
+}

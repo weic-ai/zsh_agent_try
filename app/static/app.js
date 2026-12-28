@@ -1,9 +1,22 @@
 const NODES = ["planner", "executor", "critic", "reporter"];
 const GUEST_EPHEMERAL_ID = `ge-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
-let currentUserRole = null; // "admin" | "guest" | null
-let authGateSelectedRole = "admin";
-let authConfigState = { admin_configured: true, guest_configured: false };
+let currentUserRole = null; // "super_admin" | "org_admin" | "org_member" | "personal" | "guest" | null
+let currentUsername = "";
+let currentOrgId = "";
+let currentOrgName = "";
+let canReadKb = false;
+let canWriteKb = false;
+let canManageOrg = false;
+let activeKbScope = sessionStorage.getItem("lumina-super-kb-scope") || "admin_private";
+let availableKbScopes = [];
+let authGateSelectedRole = "account";
+let authConfigState = {
+  admin_configured: true,
+  guest_configured: false,
+  registration_enabled: true,
+  guest_idle_minutes: 30,
+};
 let currentAgentMode = localStorage.getItem("lumina-workspace-mode") === "research" ? "research" : "chat";
 let currentReportStyle = localStorage.getItem("lumina-report-style") || localStorage.getItem("deepsight-report-style") || "concise";
 let webSearchEnabled = localStorage.getItem("lumina-web-search") === "1";
@@ -15,11 +28,25 @@ const activeStreams = new Map(); // sessionId -> { sessionId, abortCtrl, reqCtx,
 let activeFollowUp = null; // { msgId, excerpt, fullText }
 let currentSessionUpdatedAt = 0;
 let cloudSyncReady = false;
-let adminLocalRestored = false;
-let guestMemoryInitialized = false;
+let restoredUserKey = "";
 
 function isGuestRole() {
   return currentUserRole === "guest";
+}
+
+function isSuperAdminRole() {
+  return currentUserRole === "super_admin";
+}
+
+function getKbScopePayloadValue() {
+  return isSuperAdminRole() ? (activeKbScope || "admin_private") : "";
+}
+
+function withKbScopeUrl(baseUrl) {
+  const sc = getKbScopePayloadValue();
+  if (!sc) return baseUrl;
+  const sep = baseUrl.includes("?") ? "&" : "?";
+  return `${baseUrl}${sep}kb_scope=${encodeURIComponent(sc)}`;
 }
 
 function makeSessionId() {
@@ -137,7 +164,7 @@ function syncFolderSelectors(folders) {
               </svg>
               <span class="sidebar-folder-name">${escapeHtml(f)}</span>
             </button>
-            ${f !== "未分类" ? `<button class="sidebar-folder-rename" type="button" data-rename-folder="${escapeHtml(f)}" title="重命名文件夹「${escapeHtml(f)}」" aria-label="重命名文件夹">✎</button>` : ""}
+            ${canWriteKb && f !== "未分类" ? `<button class="sidebar-folder-rename" type="button" data-rename-folder="${escapeHtml(f)}" title="重命名文件夹「${escapeHtml(f)}」" aria-label="重命名文件夹">✎</button>` : ""}
           </div>`
         )
         .join("");
@@ -151,9 +178,10 @@ function isPhoneViewport() {
 
 function setWorkspaceMode(mode, persist = true) {
   const phone = isPhoneViewport();
-  const next = phone ? "chat" : (mode === "research" ? "research" : "chat");
+  const forceChat = phone || Boolean(currentUserRole && !canReadKb);
+  const next = forceChat ? "chat" : (mode === "research" ? "research" : "chat");
   currentAgentMode = next;
-  if (persist && !phone) localStorage.setItem("lumina-workspace-mode", next);
+  if (persist && !forceChat) localStorage.setItem("lumina-workspace-mode", next);
   if (elWorkspace) {
     elWorkspace.classList.toggle("mode-chat", next === "chat");
     elWorkspace.classList.toggle("mode-research", next === "research");
@@ -164,7 +192,7 @@ function setWorkspaceMode(mode, persist = true) {
   if (elQueryInput) {
     elQueryInput.placeholder =
       next === "research"
-        ? "输入检索问题，或拖拽文档 / 图片入库…"
+        ? (canWriteKb ? "输入检索问题，或拖拽文档 / 图片入库…" : "输入企业共享知识库检索问题…")
         : "输入问题，或拖拽文件 / 图片…";
   }
   document.querySelectorAll("#agentModePills .mode-switch-btn").forEach((btn) => {
@@ -178,7 +206,7 @@ function setWorkspaceMode(mode, persist = true) {
 window.addEventListener("resize", () => {
   if (isPhoneViewport() && currentAgentMode !== "chat") {
     setWorkspaceMode("chat", false);
-  } else if (!isPhoneViewport()) {
+  } else if (!isPhoneViewport() && (!currentUserRole || canReadKb)) {
     const saved = localStorage.getItem("lumina-workspace-mode") === "research" ? "research" : "chat";
     if (saved !== currentAgentMode) setWorkspaceMode(saved, false);
   }
@@ -197,15 +225,57 @@ function autoResizeTextarea() {
   elQueryInput.style.height = `${Math.min(168, Math.max(30, elQueryInput.scrollHeight))}px`;
 }
 
-// ---------------- 历史会话管理（SQLite 云端同步 + localStorage 本地镜像缓存） ----------------
+// ---------------- 历史会话管理（多用户隔离云端同步 + 访客同设备 30 分钟空闲清除） ----------------
 const SESSION_LIST_KEY = "lumina-sessions";
 const ACTIVE_SESSION_KEY = "lumina-active-session";
+const GUEST_ACTIVE_SESSION_KEY = "lumina-guest-active-session";
 const CLOUD_MIGRATED_KEY = "lumina-sqlite-migrated-v1";
 const MAX_SESSIONS = 60;
 
-function readLocalSessions() {
+function getSessionListStorageKey() {
+  if (!currentUserRole || isGuestRole()) return "";
+  if (isSuperAdminRole()) return SESSION_LIST_KEY;
+  const u = String(currentUsername || "").trim().toLowerCase();
+  return u ? `${SESSION_LIST_KEY}:u:${u}` : "";
+}
+
+function getActiveSessionStorageKey() {
+  if (!currentUserRole || isGuestRole()) return "";
+  if (isSuperAdminRole()) return ACTIVE_SESSION_KEY;
+  const u = String(currentUsername || "").trim().toLowerCase();
+  return u ? `${ACTIVE_SESSION_KEY}:u:${u}` : "";
+}
+
+function readActiveSessionPreference() {
   try {
-    const raw = JSON.parse(localStorage.getItem(SESSION_LIST_KEY) || localStorage.getItem("deepsight-sessions") || "[]");
+    if (isGuestRole()) return sessionStorage.getItem(GUEST_ACTIVE_SESSION_KEY) || "";
+    const k = getActiveSessionStorageKey();
+    return k ? (localStorage.getItem(k) || "") : "";
+  } catch (_) {
+    return "";
+  }
+}
+
+function writeActiveSessionPreference(id) {
+  try {
+    if (isGuestRole()) {
+      if (id) sessionStorage.setItem(GUEST_ACTIVE_SESSION_KEY, id);
+      else sessionStorage.removeItem(GUEST_ACTIVE_SESSION_KEY);
+      return;
+    }
+    const k = getActiveSessionStorageKey();
+    if (!k) return;
+    if (id) localStorage.setItem(k, id);
+    else localStorage.removeItem(k);
+  } catch (_) {}
+}
+
+function readLocalSessions() {
+  const key = getSessionListStorageKey();
+  if (!key) return [];
+  try {
+    const fallback = isSuperAdminRole() ? localStorage.getItem("deepsight-sessions") : null;
+    const raw = JSON.parse(localStorage.getItem(key) || fallback || "[]");
     if (!Array.isArray(raw)) return [];
     return raw.filter((s) => s && s.id && Array.isArray(s.messages));
   } catch (err) {
@@ -226,9 +296,10 @@ function writeSessions(sessions) {
     return;
   }
   sessionsCache = Array.isArray(sessions) ? sessions.slice(0, MAX_SESSIONS) : [];
-  if (currentUserRole === "admin") {
+  const key = getSessionListStorageKey();
+  if (key) {
     try {
-      localStorage.setItem(SESSION_LIST_KEY, JSON.stringify(sessionsCache));
+      localStorage.setItem(key, JSON.stringify(sessionsCache));
     } catch (_) {}
   }
 }
@@ -244,7 +315,7 @@ async function flushSessionSaveToCloud(sessionId) {
     clearTimeout(entry.timerId);
     entry.timerId = 0;
   }
-  if (currentUserRole !== "admin" || !entry.record || !entry.record.id) {
+  if (!currentUserRole || !entry.record || !entry.record.id) {
     pendingSessionSaves.delete(sessionId);
     return;
   }
@@ -294,7 +365,7 @@ async function flushSessionSaveToCloud(sessionId) {
       }
     }
   } catch (_) {
-    // 瞬时断网时保留在 localStorage 缓存并进入指数退避重试队列（最多 2 次）
+    // 瞬时断网时进入指数退避重试队列（最多 2 次）
     const cur = pendingSessionSaves.get(sessionId);
     if (cur && cur.retries < 2) {
       cur.retries += 1;
@@ -305,7 +376,7 @@ async function flushSessionSaveToCloud(sessionId) {
 }
 
 function saveSessionToCloud(record, { immediate = false } = {}) {
-  if (currentUserRole !== "admin" || !record || !record.id) return;
+  if (!currentUserRole || !record || !record.id) return;
   const sid = record.id;
   const prev = pendingSessionSaves.get(sid);
   if (prev && prev.timerId) {
@@ -330,17 +401,17 @@ function deleteSessionFromCloud(sessionId) {
     if (prev && prev.timerId) clearTimeout(prev.timerId);
     pendingSessionSaves.delete(sessionId);
   }
-  if (currentUserRole !== "admin" || !sessionId) return;
+  if (!currentUserRole || !sessionId) return;
   apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
     method: "DELETE",
   }).catch(() => {});
 }
 
 async function syncCloudSessions({ reloadActive = false } = {}) {
-  if (currentUserRole !== "admin") return;
+  if (!currentUserRole) return;
   try {
     let remoteSessions = [];
-    if (localStorage.getItem(CLOUD_MIGRATED_KEY) !== "1") {
+    if (isSuperAdminRole() && localStorage.getItem(CLOUD_MIGRATED_KEY) !== "1") {
       const legacy = readLocalSessions();
       const res = await apiFetch("/api/sessions/sync", {
         method: "POST",
@@ -366,12 +437,11 @@ async function syncCloudSessions({ reloadActive = false } = {}) {
     if (currentSessionId) {
       const remoteActive = sessionsCache.find((s) => s.id === currentSessionId);
       if (!remoteActive) {
-        // 该会话已在手机或另一标签页被删除
         clearFollowUp();
         currentSessionId = null;
         currentSessionUpdatedAt = 0;
         chatHistory = [];
-        localStorage.removeItem(ACTIVE_SESSION_KEY);
+        writeActiveSessionPreference("");
         updateMemoryCounter();
         resetDagUI();
         resetEvidencePanel();
@@ -385,7 +455,7 @@ async function syncCloudSessions({ reloadActive = false } = {}) {
         loadSession(currentSessionId, { closeDrawer: false });
       }
     } else if (!chatHistory.length) {
-      const activeId = localStorage.getItem(ACTIVE_SESSION_KEY);
+      const activeId = readActiveSessionPreference();
       if (activeId && sessionsCache.some((s) => s.id === activeId)) {
         loadSession(activeId, { closeDrawer: false });
       }
@@ -407,7 +477,6 @@ function persistCurrentSession() {
   if (!currentUserRole) {
     return;
   }
-  const isAdmin = currentUserRole === "admin";
   const sessions = [...readSessions()];
   if (!chatHistory.length) {
     if (currentSessionId) {
@@ -416,13 +485,9 @@ function persistCurrentSession() {
       writeSessions(next);
       currentSessionId = null;
       currentSessionUpdatedAt = 0;
-      if (isAdmin) {
-        localStorage.removeItem(ACTIVE_SESSION_KEY);
-      }
+      writeActiveSessionPreference("");
       renderSessionList();
-      if (isAdmin) {
-        deleteSessionFromCloud(orphanId);
-      }
+      deleteSessionFromCloud(orphanId);
     }
     return;
   }
@@ -453,13 +518,9 @@ function persistCurrentSession() {
   else sessions.unshift(record);
   sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   writeSessions(sessions.slice(0, MAX_SESSIONS));
-  if (isAdmin) {
-    localStorage.setItem(ACTIVE_SESSION_KEY, currentSessionId);
-  }
+  writeActiveSessionPreference(currentSessionId);
   renderSessionList();
-  if (isAdmin) {
-    saveSessionToCloud(record);
-  }
+  saveSessionToCloud(record);
 }
 
 function renderSessionList() {
@@ -720,9 +781,7 @@ function loadSession(id, { closeDrawer = true } = {}) {
   updateMemoryCounter();
   resetDagUI();
   resetEvidencePanel();
-  if (currentUserRole === "admin") {
-    localStorage.setItem(ACTIVE_SESSION_KEY, id);
-  }
+  writeActiveSessionPreference(id);
   renderSessionList();
   if (closeDrawer) closeSessionDrawer();
 }
@@ -735,9 +794,7 @@ function startNewSession() {
   currentSessionId = null;
   currentSessionUpdatedAt = 0;
   chatHistory = [];
-  if (currentUserRole === "admin") {
-    localStorage.removeItem(ACTIVE_SESSION_KEY);
-  }
+  writeActiveSessionPreference("");
   setRunButtonStreaming(false);
   updateMemoryCounter();
   resetDagUI();
@@ -760,17 +817,13 @@ function deleteSession(id) {
   }
   const sessions = readSessions().filter((s) => s.id !== id);
   writeSessions(sessions);
-  if (currentUserRole === "admin") {
-    deleteSessionFromCloud(id);
-  }
+  deleteSessionFromCloud(id);
   if (currentSessionId === id) {
     clearFollowUp();
     currentSessionId = null;
     currentSessionUpdatedAt = 0;
     chatHistory = [];
-    if (currentUserRole === "admin") {
-      localStorage.removeItem(ACTIVE_SESSION_KEY);
-    }
+    writeActiveSessionPreference("");
     setRunButtonStreaming(false);
     updateMemoryCounter();
     resetDagUI();
@@ -1314,55 +1367,199 @@ function updateMemoryCounter() {
   }
 }
 
-function applyRoleUI(role) {
-  currentUserRole = role === "guest" ? "guest" : "admin";
-  const isGuest = currentUserRole === "guest";
+function syncKbScopeSelectOptions() {
+  const topSel = document.getElementById("topKbScopeSelect");
+  const modalBar = document.getElementById("kbScopeBar");
+  const modalSel = document.getElementById("kbScopeSelect");
+  const isSuper = isSuperAdminRole();
+
+  if (!isSuper) {
+    if (topSel) topSel.classList.add("hidden");
+    if (modalBar) modalBar.classList.add("hidden");
+    return;
+  }
+
+  const scopes = Array.isArray(availableKbScopes) && availableKbScopes.length
+    ? availableKbScopes
+    : [{ id: "admin_private", name: "我的私有知识库" }];
+  if (!scopes.some((s) => s.id === activeKbScope)) {
+    activeKbScope = "admin_private";
+    sessionStorage.setItem("lumina-super-kb-scope", activeKbScope);
+  }
+  const optsHtml = scopes
+    .map((s) => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)}</option>`)
+    .join("");
+
+  if (topSel) {
+    topSel.innerHTML = optsHtml;
+    topSel.value = activeKbScope;
+    topSel.classList.toggle("hidden", scopes.length <= 1 && activeKbScope === "admin_private");
+  }
+  if (modalBar && modalSel) {
+    modalSel.innerHTML = optsHtml;
+    modalSel.value = activeKbScope;
+    modalBar.classList.remove("hidden");
+  }
+}
+
+function syncIngestModalPermissionUI() {
+  const titleEl = document.getElementById("ingestModalTitle");
+  const tipEl = document.getElementById("ingestModalTip");
+  const writeSec = document.getElementById("kbWriteUploadSection");
+  document.querySelectorAll(".kb-write-only").forEach((el) => {
+    el.classList.toggle("hidden", !canWriteKb);
+  });
+  if (writeSec) writeSec.classList.toggle("hidden", !canWriteKb);
+
+  if (titleEl) {
+    if (!canWriteKb) {
+      titleEl.textContent = `${currentOrgName ? `${currentOrgName} · ` : ""}企业共享知识库（只读）`;
+    } else if (currentUserRole === "org_admin") {
+      titleEl.textContent = `${currentOrgName || "企业"} · 共享知识库管理`;
+    } else if (isSuperAdminRole() && activeKbScope && activeKbScope !== "admin_private") {
+      const hit = (availableKbScopes || []).find((s) => s.id === activeKbScope);
+      titleEl.textContent = hit ? `${hit.name} · 管理` : "企业知识库管理";
+    } else {
+      titleEl.textContent = "文档管理";
+    }
+  }
+  if (tipEl) {
+    tipEl.textContent = canWriteKb
+      ? "支持查看内容、重命名、新建文件夹及勾选多条资料一键划入同一文件夹。"
+      : "你拥有本企业共享知识库只读检索与预览权限；上传、重命名、建文件夹与删除仅企业管理员可操作。";
+  }
+}
+
+function applyRoleUI(role, data = {}) {
+  const normalizedRole =
+    role === "admin" ? "super_admin" : (role || "guest");
+  currentUserRole = normalizedRole;
+  currentUsername = String(data.username || (normalizedRole === "super_admin" ? "admin" : ""));
+  currentOrgId = String(data.org_id || "");
+  currentOrgName = String(data.org_name || "");
+  canReadKb = Boolean(data.can_read_kb !== undefined ? data.can_read_kb : normalizedRole === "super_admin");
+  canWriteKb = Boolean(data.can_write_kb !== undefined ? data.can_write_kb : normalizedRole === "super_admin");
+  canManageOrg = Boolean(data.can_manage_org !== undefined ? data.can_manage_org : normalizedRole === "super_admin");
+  availableKbScopes = Array.isArray(data.available_kb_scopes) ? data.available_kb_scopes : [];
+  if (isSuperAdminRole() && data.active_kb_scope) {
+    activeKbScope = String(data.active_kb_scope);
+    sessionStorage.setItem("lumina-super-kb-scope", activeKbScope);
+  } else if (!isSuperAdminRole()) {
+    activeKbScope = String(data.active_kb_scope || "");
+  }
+
+  const isGuest = isGuestRole();
+  const isSuper = isSuperAdminRole();
   document.body.classList.toggle("is-guest-mode", isGuest);
 
   const elIngestNav = document.getElementById("btnOpenIngest");
+  const elIngestLabel = document.getElementById("navIngestLabel");
+  const elUserOrgNav = document.getElementById("btnOpenUserOrgAdmin");
+  const elOrgTeamNav = document.getElementById("btnOpenOrgTeam");
   const elGuestNav = document.getElementById("btnOpenGuestConfig");
   const elGuestLogsNav = document.getElementById("btnOpenGuestLogs");
   const elFolderHead = document.getElementById("sidebarFolderHead");
+  const elSidebarAddFolder = document.getElementById("btnSidebarNewFolder");
   const elHistoryHead = document.getElementById("sidebarHistoryHead");
   const elSearchBtn = document.getElementById("btnSearchSessions");
   const elSyncNote = document.getElementById("sidebarSyncNote");
+  const elModePills = document.getElementById("agentModePills");
+  const elIdentityBadge = document.getElementById("userIdentityBadge");
 
-  if (elIngestNav) elIngestNav.classList.toggle("hidden", isGuest);
-  if (elBtnComposerKb) elBtnComposerKb.classList.toggle("hidden", isGuest);
-  if (elGuestNav) elGuestNav.classList.toggle("hidden", isGuest);
-  if (elGuestLogsNav) elGuestLogsNav.classList.toggle("hidden", isGuest);
-  if (elFolderHead) elFolderHead.classList.toggle("hidden", isGuest);
-  if (elSidebarFolderList) elSidebarFolderList.classList.toggle("hidden", isGuest);
+  if (elIngestNav) elIngestNav.classList.toggle("hidden", !canReadKb);
+  if (elIngestLabel) {
+    elIngestLabel.textContent = isSuper
+      ? (activeKbScope && activeKbScope !== "admin_private" ? "企业知识库" : "知识库")
+      : "企业知识库";
+  }
+  if (elBtnComposerKb) elBtnComposerKb.classList.toggle("hidden", !canReadKb);
+  if (elUserOrgNav) elUserOrgNav.classList.toggle("hidden", !isSuper);
+  if (elOrgTeamNav) elOrgTeamNav.classList.toggle("hidden", currentUserRole !== "org_admin");
+  if (elGuestNav) elGuestNav.classList.toggle("hidden", !isSuper);
+  if (elGuestLogsNav) elGuestLogsNav.classList.toggle("hidden", !isSuper);
+  if (elFolderHead) elFolderHead.classList.toggle("hidden", !canReadKb);
+  if (elSidebarAddFolder) elSidebarAddFolder.classList.toggle("hidden", !canWriteKb);
+  if (elSidebarFolderList) elSidebarFolderList.classList.toggle("hidden", !canReadKb);
+  if (elModePills) elModePills.classList.toggle("hidden", !canReadKb);
   if (elHistoryHead) elHistoryHead.classList.remove("hidden");
   if (elSearchBtn) elSearchBtn.classList.remove("hidden");
-  if (elSyncNote) elSyncNote.classList.toggle("hidden", isGuest);
-
-  if (isGuest) {
-    // 访客仅在当前页面会话内存中保留多对话历史列表（定时 refreshStatus 不清空，刷新或重进网页自动清零）
-    if (!guestMemoryInitialized) {
-      guestMemoryInitialized = true;
-      sessionsCache = [];
+  if (elSyncNote) {
+    elSyncNote.classList.remove("hidden");
+    if (isGuest) {
+      elSyncNote.textContent = "同设备刷新保留对话，空闲满 30 分钟自动清除。";
+    } else if (currentUserRole === "org_admin" || currentUserRole === "org_member") {
+      elSyncNote.textContent = "个人对话独立保密，企业知识库团队共享。";
+    } else {
+      elSyncNote.textContent = "会话已云端同步，手机与电脑实时互通。";
     }
-    renderSessionList();
-  } else if (!adminLocalRestored) {
-    guestMemoryInitialized = false;
-    adminLocalRestored = true;
-    sessionsCache = readLocalSessions();
-    const activeId = localStorage.getItem(ACTIVE_SESSION_KEY);
-    if (!chatHistory.length && activeId && sessionsCache.some((s) => s.id === activeId)) {
+  }
+
+  if (elIdentityBadge) {
+    let badgeText = "";
+    if (isSuper) {
+      badgeText = "👑 超管";
+    } else if (currentUserRole === "org_admin") {
+      badgeText = `🏢 ${currentOrgName || "企业"} · 管理员 (${currentUsername})`;
+    } else if (currentUserRole === "org_member") {
+      badgeText = `🏢 ${currentOrgName || "企业"} · 成员 (${currentUsername})`;
+    } else if (currentUserRole === "personal") {
+      badgeText = `👤 ${currentUsername}`;
+    } else if (isGuest) {
+      badgeText = "🕒 临时访客";
+    }
+    elIdentityBadge.textContent = badgeText;
+    elIdentityBadge.classList.toggle("hidden", !badgeText);
+  }
+
+  syncKbScopeSelectOptions();
+  syncIngestModalPermissionUI();
+
+  if (!canReadKb && currentAgentMode !== "chat") {
+    setWorkspaceMode("chat", false);
+  } else {
+    setWorkspaceMode(currentAgentMode, false);
+  }
+
+  const nextUserKey = `${currentUserRole}:${currentUsername.toLowerCase()}`;
+  if (restoredUserKey !== nextUserKey) {
+    restoredUserKey = nextUserKey;
+    cloudSyncReady = false;
+    sessionsCache = isGuest ? [] : readLocalSessions();
+    const activeId = readActiveSessionPreference();
+    if (!isGuest && !chatHistory.length && activeId && sessionsCache.some((s) => s.id === activeId)) {
       loadSession(activeId, { closeDrawer: false });
     } else {
       renderSessionList();
     }
+  } else if (
+    isGuest &&
+    cloudSyncReady &&
+    data.guest_has_active_sandbox === false &&
+    !hasAnyActiveStream() &&
+    pendingSessionSaves.size === 0 &&
+    (sessionsCache.length > 0 || chatHistory.length > 0)
+  ) {
+    // 访客同设备空闲超过 30 分钟：服务端内存沙箱已自动销毁，前端同步清零
+    clearFollowUp();
+    sessionsCache = [];
+    currentSessionId = null;
+    currentSessionUpdatedAt = 0;
+    chatHistory = [];
+    writeActiveSessionPreference("");
+    updateMemoryCounter();
+    resetDagUI();
+    resetEvidencePanel();
+    showWelcome();
+    renderSessionList();
   }
 }
 
 async function refreshStatus() {
   try {
-    const res = await apiFetch("/api/status");
+    const res = await apiFetch(withKbScopeUrl("/api/status"));
     const data = await res.json();
     hideAuthGate();
-    applyRoleUI(data.role || "admin", data);
+    applyRoleUI(data.role || "super_admin", data);
     if (data.is_live_llm) {
       elEngineBadge.textContent = `真实模型 · ${data.model}`;
       elEngineBadge.classList.add("live");
@@ -1372,20 +1569,20 @@ async function refreshStatus() {
       elEngineBadge.classList.remove("live");
       if (elComposerModelText) elComposerModelText.textContent = "离线 Mock";
     }
-    syncFolderSelectors(isGuestRole() ? [] : (data.folders || []));
-    allowKeyUpdate = !isGuestRole() && data.allow_key_update !== false;
+    syncFolderSelectors(canReadKb ? (data.folders || []) : []);
+    allowKeyUpdate = isSuperAdminRole() && data.allow_key_update !== false;
     const keyBtn = document.getElementById("btnOpenKey");
     if (keyBtn) keyBtn.classList.toggle("hidden", !allowKeyUpdate);
     const lockBtn = document.getElementById("btnLock");
-    if (lockBtn) lockBtn.classList.toggle("hidden", !data.auth_required && !isGuestRole());
+    if (lockBtn) lockBtn.classList.toggle("hidden", !data.auth_required && !isGuestRole() && isSuperAdminRole());
     const guestTip = document.getElementById("guestModalStatus");
-    if (guestTip && !isGuestRole()) {
+    if (guestTip && isSuperAdminRole()) {
       guestTip.textContent = data.guest_configured
-        ? "当前状态：✅ 访客通道已开启。访客仅能使用隔离临时页面，无法查看管理员知识库与聊天记录。"
-        : "当前状态：⚪ 访客通道未开启。设置下方访客密码后，访客即可在登录页选择「访客」进入。";
+        ? "当前状态：✅ 临时访客通道已开启。访客同设备刷新不丢记录，超过 30 分钟未操作自动清除，无法查看任何知识库。"
+        : "当前状态：⚪ 临时访客通道未开启。设置下方访客口令后，访客即可在登录页选择「临时访客」免注册体验。";
     }
-    syncGuestLogBadge(isGuestRole() ? 0 : Number(data.guest_log_count || 0));
-    if (!isGuestRole() && !cloudSyncReady) {
+    syncGuestLogBadge(isSuperAdminRole() ? Number(data.guest_log_count || 0) : 0);
+    if (!cloudSyncReady) {
       cloudSyncReady = true;
       await syncCloudSessions({ reloadActive: true });
     }
@@ -1512,17 +1709,21 @@ function renderAttachBar() {
         <div class="attach-chip">
           ${a.url ? `<img src="${escapeHtml(a.url)}" />` : "🖼"}
           <span>${escapeHtml(a.filename)}</span>
-          <label class="chip-opt" title="勾选后该图片也会通过视觉识别存入知识库供后续检索">
-            <input type="checkbox" data-ingest-idx="${i}" ${a.ingested ? "checked" : ""} /> 存入知识库
-          </label>
+          ${
+            canWriteKb
+              ? `<label class="chip-opt" title="勾选后该图片也会通过视觉识别存入知识库供后续检索">
+                  <input type="checkbox" data-ingest-idx="${i}" ${a.ingested ? "checked" : ""} /> 存入知识库
+                </label>`
+              : `<span class="muted-text">(当次对话)</span>`
+          }
           <span class="x" data-remove-idx="${i}" title="取消并删除该图片">✕</span>
         </div>`;
     }
     return `
       <div class="attach-chip">
-        <span>📄 ${escapeHtml(a.filename)} (已入库 ${a.added_chunks || 0} 块)</span>
-        <button type="button" class="chip-keep-btn" data-keep-idx="${i}" title="保留在知识库中，不发送对话消息">仅入库</button>
-        <span class="x" data-remove-idx="${i}" title="撤销上传并从知识库中删除">✕</span>
+        <span>📄 ${escapeHtml(a.filename)} (${canWriteKb ? "已入库" : "临时解析"} ${a.added_chunks || 0} 块)</span>
+        ${canWriteKb ? `<button type="button" class="chip-keep-btn" data-keep-idx="${i}" title="保留在知识库中，不发送对话消息">仅入库</button>` : ""}
+        <span class="x" data-remove-idx="${i}" title="撤销上传">✕</span>
       </div>`;
   }).join("");
 }
@@ -1542,6 +1743,8 @@ async function uploadFiles(fileList) {
     const fd = new FormData();
     fd.append("file", f, item.filename);
     fd.append("ingest", isImage ? "false" : "true");
+    const sc = getKbScopePayloadValue();
+    if (sc) fd.append("kb_scope", sc);
     try {
       const res = await apiFetch("/api/upload", { method: "POST", body: fd });
       const data = await res.json();
@@ -1730,6 +1933,7 @@ async function runAgentRequest({
         retrieval_mode: "hybrid",
         report_style: currentReportStyle,
         folder: elResearchFolderSelect ? elResearchFolderSelect.value : "",
+        kb_scope: getKbScopePayloadValue(),
         web_search: webSearchEnabled,
         deep_thinking: deepThinkingEnabled,
         max_iterations: 2,
@@ -1737,6 +1941,10 @@ async function runAgentRequest({
         attachments: attachmentIds,
       }),
     });
+    if (!resp.ok) {
+      const errBody = await resp.json().catch(() => null);
+      throw new Error((errBody && errBody.detail) || `请求失败 (${resp.status})`);
+    }
 
     const reader = resp.body.getReader();
     const decoder = new TextDecoder("utf-8");
@@ -1857,8 +2065,10 @@ async function sendMessage() {
     ? `【针对上文回复的追问】\n参考回复片段：\n${followUpSnap.fullText.slice(0, 650)}\n\n用户追问：${query || historyUserLabel}`
     : query;
 
-  const forceMode = isPhoneViewport() ? "chat" : (docAtts.length ? "research" : currentAgentMode);
-  if (!isPhoneViewport() && forceMode === "research" && currentAgentMode !== "research") {
+  const forceMode = isPhoneViewport()
+    ? "chat"
+    : (docAtts.length ? "research" : (canReadKb ? currentAgentMode : "chat"));
+  if (!isPhoneViewport() && canReadKb && forceMode === "research" && currentAgentMode !== "research") {
     setWorkspaceMode("research");
   }
   const priorHistory = chatHistory.slice(-12);
@@ -1952,9 +2162,7 @@ function finalizeAssistantReply(streamState, replyMarkdown, reasoningText = "", 
     sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     writeSessions(sessions.slice(0, MAX_SESSIONS));
     renderSessionList();
-    if (currentUserRole === "admin") {
-      saveSessionToCloud(updated);
-    }
+    saveSessionToCloud(updated);
   }
 }
 
@@ -2568,7 +2776,7 @@ function renderFolderTabs() {
   ];
   tabsEl.innerHTML = tabsHtml.join("");
 
-  const canManageActiveFolder = Boolean(activeFolderFilter && activeFolderFilter !== "未分类");
+  const canManageActiveFolder = Boolean(canWriteKb && activeFolderFilter && activeFolderFilter !== "未分类");
   if (renameFolderBtn) renameFolderBtn.classList.toggle("hidden", !canManageActiveFolder);
   if (delFolderBtn) delFolderBtn.classList.toggle("hidden", !canManageActiveFolder);
   const catInput = document.getElementById("docCatInput");
@@ -2581,13 +2789,21 @@ function renderUploadListFiltered() {
   const box = document.getElementById("uploadList");
   const countEl = document.getElementById("docListCount");
   if (!box) return;
+  syncIngestModalPermissionUI();
   const visible = getVisibleKbItems();
   if (countEl) countEl.textContent = String(visible.length);
 
   if (!visible.length) {
-    const msg = activeFolderFilter
-      ? `文件夹「${escapeHtml(activeFolderFilter)}」中暂无资料，可勾选其他资料移入，或直接上传到此文件夹。`
-      : "当前知识库为空，点击下方按钮即可上传文件或粘贴文本入库。";
+    let msg;
+    if (!canWriteKb) {
+      msg = activeFolderFilter
+        ? `文件夹「${escapeHtml(activeFolderFilter)}」中暂无资料。`
+        : "当前企业共享知识库暂无资料，请等待企业管理员上传。";
+    } else {
+      msg = activeFolderFilter
+        ? `文件夹「${escapeHtml(activeFolderFilter)}」中暂无资料，可勾选其他资料移入，或直接上传到此文件夹。`
+        : "当前知识库为空，点击下方按钮即可上传文件或粘贴文本入库。";
+    }
     box.innerHTML = `<div class="empty-small">${msg}</div>`;
     updateBatchFolderBar();
     return;
@@ -2600,21 +2816,27 @@ function renderUploadListFiltered() {
       const lookupId = it.doc_id || it.file_id || "";
       const fileUrl = it.url || "";
       const checked = selectedDocIds.has(lookupId) ? " checked" : "";
+      const checkHtml = canWriteKb
+        ? `<input class="doc-check" type="checkbox" data-select-id="${escapeHtml(lookupId)}"${checked} aria-label="选择文档" />`
+        : "";
+      const writeBtnsHtml = canWriteKb
+        ? `<button class="upload-edit-btn" type="button" data-edit-id="${escapeHtml(lookupId)}"
+              data-edit-title="${escapeHtml(it.filename || "")}"
+              data-edit-folder="${escapeHtml(folder)}" title="重命名或更改文件夹">编辑</button>
+            <button class="upload-del" type="button" title="删除该文档"
+              data-del-type="${it.type}" data-file-id="${escapeHtml(it.file_id || "")}"
+              data-doc-id="${escapeHtml(it.doc_id || "")}">🗑</button>`
+        : "";
       return `
         <div class="upload-item" data-view-id="${escapeHtml(lookupId)}" data-view-url="${escapeHtml(fileUrl)}" role="button" tabindex="0" title="${fileUrl ? "点击直接打开源文件" : "点击查看内容"}">
-          <input class="doc-check" type="checkbox" data-select-id="${escapeHtml(lookupId)}"${checked} aria-label="选择文档" />
+          ${checkHtml}
           <div class="upload-item-main">
             <div class="upload-item-name" title="${escapeHtml(it.filename || "")}">${escapeHtml(it.filename || "未命名")}</div>
             <div class="upload-item-meta">${escapeHtml(folder)} · ${kindLabel}</div>
           </div>
           <div class="upload-actions">
             <button class="upload-view-btn" type="button" data-view-id="${escapeHtml(lookupId)}" data-view-url="${escapeHtml(fileUrl)}" title="${fileUrl ? "直接打开源文件" : "查看内容"}">查看</button>
-            <button class="upload-edit-btn" type="button" data-edit-id="${escapeHtml(lookupId)}"
-              data-edit-title="${escapeHtml(it.filename || "")}"
-              data-edit-folder="${escapeHtml(folder)}" title="重命名或更改文件夹">编辑</button>
-            <button class="upload-del" type="button" title="删除该文档"
-              data-del-type="${it.type}" data-file-id="${escapeHtml(it.file_id || "")}"
-              data-doc-id="${escapeHtml(it.doc_id || "")}">🗑</button>
+            ${writeBtnsHtml}
           </div>
         </div>`;
     })
@@ -2626,9 +2848,10 @@ async function loadUploadList() {
   const box = document.getElementById("uploadList");
   const countEl = document.getElementById("docListCount");
   if (!box) return;
+  syncIngestModalPermissionUI();
   box.innerHTML = `<div class="empty-small">加载中…</div>`;
   try {
-    const res = await apiFetch("/api/uploads");
+    const res = await apiFetch(withKbScopeUrl("/api/uploads"));
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "加载失败");
     allKbItems = data.items || [];
@@ -2642,6 +2865,7 @@ async function loadUploadList() {
 }
 
 async function promptCreateFolder(openManagerAfter = false) {
+  if (!canWriteKb) return;
   const raw = prompt("请输入新文件夹名称（例如：数据结构、课程讲义、美食照片）：");
   if (raw === null) return;
   const name = raw.trim();
@@ -2650,7 +2874,7 @@ async function promptCreateFolder(openManagerAfter = false) {
     const res = await apiFetch("/api/folders", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name }),
+      body: JSON.stringify({ name, kb_scope: getKbScopePayloadValue() }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "创建失败");
@@ -2695,7 +2919,7 @@ async function openDocumentPreview(lookupId) {
   bodyEl.innerHTML = `<div class="empty-small">加载中…</div>`;
 
   try {
-    const res = await apiFetch(`/api/documents/${encodeURIComponent(lookupId)}`);
+    const res = await apiFetch(withKbScopeUrl(`/api/documents/${encodeURIComponent(lookupId)}`));
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "读取失败");
 
@@ -2801,7 +3025,7 @@ async function submitFolderRename() {
     const res = await apiFetch("/api/folders/rename", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ old_name: oldName, new_name: newName }),
+      body: JSON.stringify({ old_name: oldName, new_name: newName, kb_scope: getKbScopePayloadValue() }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "重命名失败");
@@ -2831,7 +3055,11 @@ async function executeDeleteFolder(folderName, deleteDocs) {
     const res = await apiFetch("/api/folders/delete", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: folderName, delete_docs: Boolean(deleteDocs) }),
+      body: JSON.stringify({
+        name: folderName,
+        delete_docs: Boolean(deleteDocs),
+        kb_scope: getKbScopePayloadValue(),
+      }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "删除失败");
@@ -2985,7 +3213,11 @@ if (elBtnApplyBatchFolder) {
       const res = await apiFetch("/api/documents/batch-folder", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ doc_ids: [...selectedDocIds], folder }),
+        body: JSON.stringify({
+          doc_ids: [...selectedDocIds],
+          folder,
+          kb_scope: getKbScopePayloadValue(),
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "移动失败");
@@ -3017,7 +3249,7 @@ if (elBtnSaveDocEdit) {
       const res = await apiFetch(`/api/documents/${encodeURIComponent(editingDocId)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title, folder }),
+        body: JSON.stringify({ title, folder, kb_scope: getKbScopePayloadValue() }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "保存失败");
@@ -3036,11 +3268,12 @@ if (elBtnSaveDocEdit) {
 document.getElementById("btnRefreshDocs").addEventListener("click", loadUploadList);
 
 document.getElementById("btnClearAllDocs").addEventListener("click", async () => {
-  if (!confirm("确定清空知识库中的全部文档？当前对话也会自动开启新会话以彻底隔离旧文件上下文。")) return;
+  if (!canWriteKb) return;
+  if (!confirm("确定清空当前知识库空间中的全部文档？当前对话也会自动开启新会话以彻底隔离旧文件上下文。")) return;
   const btn = document.getElementById("btnClearAllDocs");
   btn.disabled = true;
   try {
-    const res = await apiFetch("/api/kb/clear", { method: "POST" });
+    const res = await apiFetch(withKbScopeUrl("/api/kb/clear"), { method: "POST" });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "清空失败");
     activeFolderFilter = "";
@@ -3084,9 +3317,10 @@ elUploadListBox.addEventListener("click", async (e) => {
     const name = btn.closest(".upload-item")?.querySelector(".upload-item-name")?.textContent || "该文档";
     if (!confirm(`删除文档「${name}」？其知识库切块将立即移除，并自动开启新会话避免旧聊天记忆残留。`)) return;
     const type = btn.getAttribute("data-del-type");
-    const target = type === "file"
+    const rawTarget = type === "file"
       ? `/api/upload/${encodeURIComponent(btn.getAttribute("data-file-id"))}`
       : `/api/documents/${encodeURIComponent(btn.getAttribute("data-doc-id"))}`;
+    const target = withKbScopeUrl(rawTarget);
     btn.disabled = true;
     try {
       const res = await apiFetch(target, { method: "DELETE" });
@@ -3129,12 +3363,25 @@ elUploadListBox.addEventListener("keydown", (e) => {
   }
 });
 
-// 点击预览/编辑/文件夹弹窗遮罩或按 Esc 关闭弹窗
+// 点击预览/编辑/管理弹窗遮罩或按 Esc 关闭弹窗
 const elDocPreviewModal = document.getElementById("docPreviewModal");
 const elDocEditModal = document.getElementById("docEditModal");
 const elFolderRenameModal = document.getElementById("folderRenameModal");
 const elFolderDeleteModal = document.getElementById("folderDeleteModal");
-[elDocPreviewModal, elDocEditModal, elFolderRenameModal, elFolderDeleteModal].forEach((m) => {
+const elAdminManageModal = document.getElementById("adminManageModal");
+const elOrgTeamModal = document.getElementById("orgTeamModal");
+const elGuestLogsModal = document.getElementById("guestLogsModal");
+const elGuestModal = document.getElementById("guestModal");
+[
+  elDocPreviewModal,
+  elDocEditModal,
+  elFolderRenameModal,
+  elFolderDeleteModal,
+  elAdminManageModal,
+  elOrgTeamModal,
+  elGuestLogsModal,
+  elGuestModal,
+].forEach((m) => {
   if (m) {
     m.addEventListener("click", (e) => {
       if (e.target === m) m.classList.add("hidden");
@@ -3146,7 +3393,18 @@ document.addEventListener("keydown", (e) => {
     const ingestModal = document.getElementById("ingestModal");
     const keyModal = document.getElementById("keyModal");
     let closedModal = false;
-    for (const m of [elFolderDeleteModal, elFolderRenameModal, elDocEditModal, elDocPreviewModal, ingestModal, keyModal]) {
+    for (const m of [
+      elFolderDeleteModal,
+      elFolderRenameModal,
+      elDocEditModal,
+      elDocPreviewModal,
+      ingestModal,
+      elAdminManageModal,
+      elOrgTeamModal,
+      elGuestLogsModal,
+      elGuestModal,
+      keyModal,
+    ]) {
       if (m && !m.classList.contains("hidden")) {
         m.classList.add("hidden");
         closedModal = true;
@@ -3163,14 +3421,42 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
+async function handleSuperAdminKbScopeSwitch(nextScope) {
+  if (!isSuperAdminRole()) return;
+  activeKbScope = nextScope || "admin_private";
+  sessionStorage.setItem("lumina-super-kb-scope", activeKbScope);
+  activeFolderFilter = "";
+  selectedDocIds.clear();
+  if (elResearchFolderSelect) elResearchFolderSelect.value = "";
+  await refreshStatus();
+  const ingestModal = document.getElementById("ingestModal");
+  if (ingestModal && !ingestModal.classList.contains("hidden")) {
+    await loadUploadList();
+  }
+}
+
+const elTopKbScopeSelect = document.getElementById("topKbScopeSelect");
+if (elTopKbScopeSelect) {
+  elTopKbScopeSelect.addEventListener("change", () => {
+    handleSuperAdminKbScopeSwitch(elTopKbScopeSelect.value);
+  });
+}
+const elModalKbScopeSelect = document.getElementById("kbScopeSelect");
+if (elModalKbScopeSelect) {
+  elModalKbScopeSelect.addEventListener("change", () => {
+    handleSuperAdminKbScopeSwitch(elModalKbScopeSelect.value);
+  });
+}
+
 document.getElementById("btnModalUploadFile").addEventListener("click", () => {
+  if (!canWriteKb) return;
   document.getElementById("modalFileInput").click();
 });
 
 document.getElementById("modalFileInput").addEventListener("change", async (e) => {
   const files = [...e.target.files];
   e.target.value = "";
-  if (!files.length) return;
+  if (!files.length || !canWriteKb) return;
   const btn = document.getElementById("btnModalUploadFile");
   const hint = document.getElementById("modalUploadHint");
   const targetFolder = activeFolderFilter || "未分类";
@@ -3182,6 +3468,9 @@ document.getElementById("modalFileInput").addEventListener("change", async (e) =
     fd.append("file", f, f.name);
     fd.append("ingest", "true");
     fd.append("category", targetFolder);
+    fd.append("target", "kb");
+    const sc = getKbScopePayloadValue();
+    if (sc) fd.append("kb_scope", sc);
     try {
       const res = await apiFetch("/api/upload", { method: "POST", body: fd });
       const data = await res.json();
@@ -3202,6 +3491,7 @@ document.getElementById("btnOpenKey").addEventListener("click", () => {
 });
 
 document.getElementById("btnSubmitDoc").addEventListener("click", async () => {
+  if (!canWriteKb) return;
   const title = document.getElementById("docTitleInput").value.trim();
   const category = document.getElementById("docCatInput").value.trim() || "custom";
   const content = document.getElementById("docBodyInput").value.trim();
@@ -3216,7 +3506,12 @@ document.getElementById("btnSubmitDoc").addEventListener("click", async () => {
     const res = await apiFetch("/api/documents", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title, category, content }),
+      body: JSON.stringify({
+        title,
+        category,
+        content,
+        kb_scope: getKbScopePayloadValue(),
+      }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "入库失败");
@@ -3230,7 +3525,7 @@ document.getElementById("btnSubmitDoc").addEventListener("click", async () => {
     alert(err.message);
   } finally {
     btn.disabled = false;
-    btn.textContent = "切分并重建双路索引";
+    btn.textContent = "导入并重建索引";
   }
 });
 
@@ -3259,7 +3554,7 @@ document.getElementById("btnClearKey").addEventListener("click", () => {
 });
 
 
-// 管理员 / 访客 双身份验证与访客密码管理
+// 三标签认证体系（账号登录 | 注册账号 | 临时访客）与用户/企业空间管理
 function setAuthGateError(text = "") {
   const msg = document.getElementById("authGateMsg");
   if (!msg) return;
@@ -3269,19 +3564,58 @@ function setAuthGateError(text = "") {
 }
 
 function syncAuthRoleUI() {
-  const input = document.getElementById("authTokenInput");
+  const userWrap = document.getElementById("authUsernameWrap");
+  const userInp = document.getElementById("authUsernameInput");
+  const pwdInp = document.getElementById("authTokenInput");
+  const inviteWrap = document.getElementById("authInviteWrap");
   const btn = document.getElementById("btnAuthLogin");
+
   document.querySelectorAll("#authRoleTabs .auth-role-tab").forEach((tab) => {
     const active = tab.getAttribute("data-auth-role") === authGateSelectedRole;
     tab.classList.toggle("active", active);
     tab.setAttribute("aria-selected", active ? "true" : "false");
   });
-  if (input) input.placeholder = "输入密码";
-  if (btn) btn.textContent = "登录";
-  if (authGateSelectedRole === "guest" && !authConfigState.guest_configured) {
-    setAuthGateError("未设置访客密码");
-    if (btn) btn.disabled = true;
+
+  if (authGateSelectedRole === "guest") {
+    if (userWrap) userWrap.classList.add("hidden");
+    if (inviteWrap) inviteWrap.classList.add("hidden");
+    if (pwdInp) {
+      pwdInp.placeholder = "输入临时访客口令";
+      pwdInp.autocomplete = "current-password";
+    }
+    if (btn) btn.textContent = "以临时访客进入";
+    if (!authConfigState.guest_configured) {
+      setAuthGateError("管理员尚未开启临时访客通道");
+      if (btn) btn.disabled = true;
+    } else {
+      setAuthGateError("");
+      if (btn) btn.disabled = false;
+    }
+  } else if (authGateSelectedRole === "register") {
+    if (userWrap) userWrap.classList.remove("hidden");
+    if (inviteWrap) inviteWrap.classList.remove("hidden");
+    if (userInp) userInp.placeholder = "设置用户名（2~24位字母/数字/中文）";
+    if (pwdInp) {
+      pwdInp.placeholder = "设置登录密码（至少 6 位）";
+      pwdInp.autocomplete = "new-password";
+    }
+    if (btn) btn.textContent = "注册并进入";
+    if (authConfigState.registration_enabled === false) {
+      setAuthGateError("管理员已暂停新用户注册");
+      if (btn) btn.disabled = true;
+    } else {
+      setAuthGateError("");
+      if (btn) btn.disabled = false;
+    }
   } else {
+    if (userWrap) userWrap.classList.remove("hidden");
+    if (inviteWrap) inviteWrap.classList.add("hidden");
+    if (userInp) userInp.placeholder = "用户名（平台超管填 admin）";
+    if (pwdInp) {
+      pwdInp.placeholder = "输入密码";
+      pwdInp.autocomplete = "current-password";
+    }
+    if (btn) btn.textContent = "登录";
     setAuthGateError("");
     if (btn) btn.disabled = false;
   }
@@ -3295,6 +3629,8 @@ async function loadAuthConfigAndShowGate(customMessage = "") {
       authConfigState = {
         admin_configured: Boolean(cfg.admin_configured),
         guest_configured: Boolean(cfg.guest_configured),
+        registration_enabled: cfg.registration_enabled !== false,
+        guest_idle_minutes: Number(cfg.guest_idle_minutes || 30),
       };
     }
   } catch (_) {}
@@ -3307,8 +3643,11 @@ function showAuthGate(message = "") {
   gate.classList.remove("hidden");
   syncAuthRoleUI();
   if (message) setAuthGateError(message);
-  const input = document.getElementById("authTokenInput");
-  if (input) setTimeout(() => input.focus(), 50);
+  const focusTarget =
+    authGateSelectedRole === "guest"
+      ? document.getElementById("authTokenInput")
+      : document.getElementById("authUsernameInput");
+  if (focusTarget) setTimeout(() => focusTarget.focus(), 50);
 }
 
 function hideAuthGate() {
@@ -3318,11 +3657,16 @@ function hideAuthGate() {
 
 document.querySelectorAll("#authRoleTabs .auth-role-tab").forEach((tab) => {
   tab.addEventListener("click", () => {
-    authGateSelectedRole = tab.getAttribute("data-auth-role") === "guest" ? "guest" : "admin";
-    const input = document.getElementById("authTokenInput");
-    if (input) input.value = "";
+    const nextRole = tab.getAttribute("data-auth-role") || "account";
+    authGateSelectedRole = ["account", "register", "guest"].includes(nextRole) ? nextRole : "account";
+    const pwdInp = document.getElementById("authTokenInput");
+    if (pwdInp) pwdInp.value = "";
     syncAuthRoleUI();
-    if (input) input.focus();
+    const focusTarget =
+      authGateSelectedRole === "guest"
+        ? pwdInp
+        : document.getElementById("authUsernameInput");
+    if (focusTarget) focusTarget.focus();
   });
 });
 
@@ -3341,43 +3685,504 @@ wirePasswordEyeToggle("btnToggleAuthPwd", "authTokenInput");
 wirePasswordEyeToggle("btnToggleGuestPwd", "guestTokenInput");
 
 async function submitAuthToken() {
-  const input = document.getElementById("authTokenInput");
+  const userInp = document.getElementById("authUsernameInput");
+  const pwdInp = document.getElementById("authTokenInput");
+  const inviteInp = document.getElementById("authInviteInput");
   const btn = document.getElementById("btnAuthLogin");
-  const token = (input ? input.value : "").trim();
-  if (!token) {
-    setAuthGateError("请输入密码");
-    return;
+
+  const username = (userInp ? userInp.value : "").trim();
+  const password = (pwdInp ? pwdInp.value : "").trim();
+  const inviteCode = (inviteInp ? inviteInp.value : "").trim();
+
+  if (authGateSelectedRole === "guest") {
+    if (!password) {
+      setAuthGateError("请输入临时访客口令");
+      return;
+    }
+  } else if (authGateSelectedRole === "register") {
+    if (!username) {
+      setAuthGateError("请设置用户名");
+      if (userInp) userInp.focus();
+      return;
+    }
+    if (password.length < 6) {
+      setAuthGateError("登录密码至少需要 6 位字符");
+      if (pwdInp) pwdInp.focus();
+      return;
+    }
+    if (!inviteCode) {
+      setAuthGateError("请输入注册邀请码");
+      if (inviteInp) inviteInp.focus();
+      return;
+    }
+  } else {
+    if (!password) {
+      setAuthGateError("请输入密码");
+      if (pwdInp) pwdInp.focus();
+      return;
+    }
   }
+
+  const origLabel = btn ? btn.textContent : "登录";
   if (btn) {
     btn.disabled = true;
-    btn.textContent = "登录中…";
+    btn.textContent = authGateSelectedRole === "register" ? "注册中…" : "登录中…";
   }
   try {
-    const res = await fetch("/api/auth/login", {
+    const endpoint = authGateSelectedRole === "register" ? "/api/auth/register" : "/api/auth/login";
+    const bodyObj =
+      authGateSelectedRole === "register"
+        ? { username, password, invite_code: inviteCode }
+        : authGateSelectedRole === "guest"
+          ? { role: "guest", password }
+          : { role: "account", username, password };
+
+    const res = await fetch(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ role: authGateSelectedRole, token }),
+      body: JSON.stringify(bodyObj),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      setAuthGateError(data.detail || "密码错误");
+      setAuthGateError(data.detail || "验证未通过，请检查输入");
       return;
     }
+    sessionStorage.removeItem("lumina-super-kb-scope");
     location.reload();
   } catch (err) {
-    setAuthGateError("登录失败，请重试");
+    setAuthGateError("网络请求失败，请重试");
   } finally {
     if (btn) {
       btn.disabled = false;
-      btn.textContent = "登录";
+      btn.textContent = origLabel;
     }
   }
 }
 
+// ---------------- 平台超管：企业空间、邀请码与用户管理 ----------------
+let adminOverviewCache = {
+  registration_enabled: true,
+  personal_invite_code: "",
+  default_daily_quota: 80,
+  organizations: [],
+  users: [],
+};
+let activeAdminTab = "orgs";
+
+function switchAdminManageTab(tabName) {
+  activeAdminTab = tabName === "users" ? "users" : "orgs";
+  document.querySelectorAll("#adminManageTabs .auth-role-tab").forEach((t) => {
+    t.classList.toggle("active", t.getAttribute("data-admin-tab") === activeAdminTab);
+  });
+  document.getElementById("adminPaneOrgs")?.classList.toggle("hidden", activeAdminTab !== "orgs");
+  document.getElementById("adminPaneUsers")?.classList.toggle("hidden", activeAdminTab !== "users");
+}
+
+document.querySelectorAll("#adminManageTabs .auth-role-tab").forEach((tab) => {
+  tab.addEventListener("click", () => switchAdminManageTab(tab.getAttribute("data-admin-tab")));
+});
+
+function formatRoleLabel(role, orgName) {
+  if (role === "org_admin") return `企业管理员 · ${orgName || "企业"}`;
+  if (role === "org_member") return `企业成员（只读） · ${orgName || "企业"}`;
+  return "个人用户（无知识库）";
+}
+
+function renderAdminOverviewModal() {
+  const chkReg = document.getElementById("chkAdminRegEnabled");
+  const selQuota = document.getElementById("selAdminDefaultQuota");
+  const txtPersonal = document.getElementById("txtPersonalInviteCode");
+  const userCountTag = document.getElementById("adminUserCountTag");
+  const orgListEl = document.getElementById("adminOrgList");
+  const userListEl = document.getElementById("adminUserList");
+
+  if (chkReg) chkReg.checked = Boolean(adminOverviewCache.registration_enabled);
+  if (selQuota) selQuota.value = String(adminOverviewCache.default_daily_quota || 80);
+  if (txtPersonal) txtPersonal.textContent = adminOverviewCache.personal_invite_code || "--";
+  const orgs = Array.isArray(adminOverviewCache.organizations) ? adminOverviewCache.organizations : [];
+  const users = Array.isArray(adminOverviewCache.users) ? adminOverviewCache.users : [];
+  if (userCountTag) userCountTag.textContent = String(users.length);
+
+  if (orgListEl) {
+    if (!orgs.length) {
+      orgListEl.innerHTML = `<div class="empty-small">暂未创建企业空间。在上方输入团队/企业名称即可一键生成企业共享知识库与专属邀请码。</div>`;
+    } else {
+      orgListEl.innerHTML = orgs
+        .map(
+          (o) => `
+          <div class="admin-org-card">
+            <div class="admin-card-head">
+              <div>
+                <div class="admin-card-title">🏢 ${escapeHtml(o.name)}</div>
+                <div class="muted-text">成员 ${Number(o.memberCount || 0)} 人 · 共享知识库 ${Number(o.docCount || 0)} / ${Number(o.maxDocs || 120)} 份资料</div>
+              </div>
+              <div class="admin-card-actions">
+                <button class="btn btn-ghost btn-mini" type="button" data-open-org-kb="${escapeHtml(o.id)}">查看/管理知识库</button>
+                <button class="btn btn-ghost btn-mini btn-destructive-text" type="button" data-delete-org="${escapeHtml(o.id)}" data-org-name="${escapeHtml(o.name)}">删除企业</button>
+              </div>
+            </div>
+            <div class="admin-code-row">
+              <span class="admin-code-label">企业成员码（知识库只读）：</span>
+              <code class="invite-code-pill">${escapeHtml(o.memberInviteCode)}</code>
+              <button class="btn btn-ghost btn-mini" type="button" data-copy-code-val="${escapeHtml(o.memberInviteCode)}">复制</button>
+              <button class="btn btn-ghost btn-mini" type="button" data-rotate-org="${escapeHtml(o.id)}" data-rotate-kind="member">刷新</button>
+            </div>
+            <div class="admin-code-row">
+              <span class="admin-code-label">企业管理员码（知识库可读写）：</span>
+              <code class="invite-code-pill">${escapeHtml(o.adminInviteCode)}</code>
+              <button class="btn btn-ghost btn-mini" type="button" data-copy-code-val="${escapeHtml(o.adminInviteCode)}">复制</button>
+              <button class="btn btn-ghost btn-mini" type="button" data-rotate-org="${escapeHtml(o.id)}" data-rotate-kind="admin">刷新</button>
+            </div>
+          </div>`
+        )
+        .join("");
+    }
+  }
+
+  if (userListEl) {
+    if (!users.length) {
+      userListEl.innerHTML = `<div class="empty-small">暂无注册用户。将邀请码发给朋友或团队成员后，他们即可在登录框「注册账号」创建账号。</div>`;
+    } else {
+      userListEl.innerHTML = users
+        .map((u) => {
+          const curVal = u.role === "personal" ? "personal:" : `${u.role}:${u.orgId || ""}`;
+          const roleClass = u.role === "org_admin" ? " org-admin" : u.role === "org_member" ? " org-member" : "";
+          const assignOptions = [
+            `<option value="personal:"${curVal === "personal:" ? " selected" : ""}>个人用户（无知识库）</option>`,
+            ...orgs.flatMap((o) => {
+              const memVal = `org_member:${o.id}`;
+              const admVal = `org_admin:${o.id}`;
+              return [
+                `<option value="${escapeHtml(memVal)}"${curVal === memVal ? " selected" : ""}>${escapeHtml(o.name)} · 普通成员（只读）</option>`,
+                `<option value="${escapeHtml(admVal)}"${curVal === admVal ? " selected" : ""}>${escapeHtml(o.name)} · 企业管理员（读写）</option>`,
+              ];
+            }),
+          ].join("");
+          return `
+            <div class="admin-user-card">
+              <div class="admin-card-head">
+                <div>
+                  <span class="admin-card-title">${escapeHtml(u.username)}</span>
+                  <span class="role-pill${roleClass}">${escapeHtml(formatRoleLabel(u.role, u.orgName))}</span>
+                  ${u.disabled ? `<span class="role-pill disabled-tag">已禁用</span>` : ""}
+                </div>
+                <span class="muted-text">今日提问 ${Number(u.quotaUsedToday || 0)} / ${Number(u.dailyQuota || 80)} 条</span>
+              </div>
+              <div class="admin-card-head">
+                <select data-user-assignment="${escapeHtml(u.id)}" aria-label="调整用户身份与所属企业">${assignOptions}</select>
+                <div class="admin-card-actions">
+                  <button class="btn btn-ghost btn-mini" type="button" data-reset-user-pwd="${escapeHtml(u.id)}" data-username="${escapeHtml(u.username)}">重置密码</button>
+                  <button class="btn btn-ghost btn-mini" type="button" data-toggle-user-disable="${escapeHtml(u.id)}" data-cur-disabled="${u.disabled ? "1" : "0"}">${u.disabled ? "启用" : "禁用"}</button>
+                  <button class="btn btn-ghost btn-mini btn-destructive-text" type="button" data-delete-user="${escapeHtml(u.id)}" data-username="${escapeHtml(u.username)}">删除</button>
+                </div>
+              </div>
+            </div>`;
+        })
+        .join("");
+    }
+  }
+}
+
+async function loadAdminOverview() {
+  if (!isSuperAdminRole()) return;
+  try {
+    const res = await apiFetch("/api/admin/overview");
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "加载管理总览失败");
+    adminOverviewCache = data;
+    renderAdminOverviewModal();
+  } catch (err) {
+    alert(err.message);
+  }
+}
+
+document.getElementById("btnOpenUserOrgAdmin")?.addEventListener("click", async () => {
+  if (!isSuperAdminRole()) return;
+  document.getElementById("adminManageModal")?.classList.remove("hidden");
+  await loadAdminOverview();
+});
+
+document.getElementById("chkAdminRegEnabled")?.addEventListener("change", async (e) => {
+  const res = await apiFetch("/api/admin/registration-config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ registration_enabled: Boolean(e.target.checked) }),
+  });
+  if (res.ok) {
+    const d = await res.json();
+    adminOverviewCache.registration_enabled = d.registration_enabled;
+  }
+});
+
+document.getElementById("selAdminDefaultQuota")?.addEventListener("change", async (e) => {
+  const res = await apiFetch("/api/admin/registration-config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ default_daily_quota: Number(e.target.value || 80) }),
+  });
+  if (res.ok) {
+    const d = await res.json();
+    adminOverviewCache.default_daily_quota = d.default_daily_quota;
+  }
+});
+
+document.getElementById("btnCopyPersonalCode")?.addEventListener("click", async (e) => {
+  const code = adminOverviewCache.personal_invite_code || "";
+  if (code && (await copyTextToClipboard(code))) {
+    e.target.textContent = "✓ 已复制";
+    setTimeout(() => { e.target.textContent = "复制"; }, 1400);
+  }
+});
+
+document.getElementById("btnRotatePersonalCode")?.addEventListener("click", async () => {
+  if (!confirm("刷新后旧的个人邀请码将立即作废（已注册账号不受影响），确定刷新？")) return;
+  const res = await apiFetch("/api/admin/registration-config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ rotate_personal_code: true }),
+  });
+  if (res.ok) {
+    const d = await res.json();
+    adminOverviewCache.personal_invite_code = d.personal_invite_code;
+    renderAdminOverviewModal();
+  }
+});
+
+async function submitCreateOrg() {
+  const inp = document.getElementById("newOrgNameInput");
+  const name = (inp ? inp.value : "").trim();
+  if (!name) {
+    alert("请输入企业或团队名称");
+    if (inp) inp.focus();
+    return;
+  }
+  const btn = document.getElementById("btnCreateOrg");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiFetch("/api/admin/orgs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "创建企业失败");
+    if (inp) inp.value = "";
+    await loadAdminOverview();
+    await refreshStatus();
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+document.getElementById("btnCreateOrg")?.addEventListener("click", submitCreateOrg);
+document.getElementById("newOrgNameInput")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    submitCreateOrg();
+  }
+});
+
+document.getElementById("adminOrgList")?.addEventListener("click", async (e) => {
+  const copyBtn = e.target.closest("[data-copy-code-val]");
+  if (copyBtn) {
+    const ok = await copyTextToClipboard(copyBtn.getAttribute("data-copy-code-val") || "");
+    if (ok) {
+      copyBtn.textContent = "✓ 已复制";
+      setTimeout(() => { copyBtn.textContent = "复制"; }, 1400);
+    }
+    return;
+  }
+
+  const rotBtn = e.target.closest("[data-rotate-org]");
+  if (rotBtn) {
+    const oid = rotBtn.getAttribute("data-rotate-org");
+    const kind = rotBtn.getAttribute("data-rotate-kind") || "member";
+    const res = await apiFetch(`/api/admin/orgs/${encodeURIComponent(oid)}/rotate-code`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ kind }),
+    });
+    if (res.ok) await loadAdminOverview();
+    return;
+  }
+
+  const openKbBtn = e.target.closest("[data-open-org-kb]");
+  if (openKbBtn) {
+    const oid = openKbBtn.getAttribute("data-open-org-kb") || "admin_private";
+    document.getElementById("adminManageModal")?.classList.add("hidden");
+    activeKbScope = oid;
+    sessionStorage.setItem("lumina-super-kb-scope", activeKbScope);
+    activeFolderFilter = "";
+    selectedDocIds.clear();
+    await refreshStatus();
+    document.getElementById("ingestModal")?.classList.remove("hidden");
+    await loadUploadList();
+    return;
+  }
+
+  const delOrgBtn = e.target.closest("[data-delete-org]");
+  if (delOrgBtn) {
+    const oid = delOrgBtn.getAttribute("data-delete-org");
+    const oname = delOrgBtn.getAttribute("data-org-name") || "该企业";
+    if (!confirm(`确定删除企业「${oname}」？该企业共享知识库中的所有资料将被清空，原企业成员将转为普通个人用户（其个人聊天记录保留）。`)) return;
+    const res = await apiFetch(`/api/admin/orgs/${encodeURIComponent(oid)}`, { method: "DELETE" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      alert(data.detail || "删除企业失败");
+      return;
+    }
+    if (activeKbScope === oid) {
+      activeKbScope = "admin_private";
+      sessionStorage.setItem("lumina-super-kb-scope", activeKbScope);
+    }
+    await loadAdminOverview();
+    await refreshStatus();
+  }
+});
+
+document.getElementById("adminUserList")?.addEventListener("change", async (e) => {
+  const sel = e.target.closest("[data-user-assignment]");
+  if (!sel) return;
+  const uid = sel.getAttribute("data-user-assignment");
+  const [role, orgId] = String(sel.value || "personal:").split(":");
+  const res = await apiFetch(`/api/admin/users/${encodeURIComponent(uid)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ role, org_id: orgId || "" }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    alert(data.detail || "修改用户角色失败");
+  }
+  await loadAdminOverview();
+});
+
+document.getElementById("adminUserList")?.addEventListener("click", async (e) => {
+  const pwdBtn = e.target.closest("[data-reset-user-pwd]");
+  if (pwdBtn) {
+    const uid = pwdBtn.getAttribute("data-reset-user-pwd");
+    const uname = pwdBtn.getAttribute("data-username") || "该用户";
+    const nextPwd = prompt(`为用户「${uname}」设置新登录密码（至少 6 位）：`);
+    if (nextPwd === null) return;
+    if (nextPwd.trim().length < 6) {
+      alert("新密码至少需要 6 位字符");
+      return;
+    }
+    const res = await apiFetch(`/api/admin/users/${encodeURIComponent(uid)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ new_password: nextPwd.trim() }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) alert(data.detail || "重置密码失败");
+    else alert(`✓ 已重置「${uname}」的密码，旧登录态已自动失效。`);
+    return;
+  }
+
+  const disBtn = e.target.closest("[data-toggle-user-disable]");
+  if (disBtn) {
+    const uid = disBtn.getAttribute("data-toggle-user-disable");
+    const nextDisabled = disBtn.getAttribute("data-cur-disabled") !== "1";
+    const res = await apiFetch(`/api/admin/users/${encodeURIComponent(uid)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ disabled: nextDisabled }),
+    });
+    if (res.ok) await loadAdminOverview();
+    return;
+  }
+
+  const delBtn = e.target.closest("[data-delete-user]");
+  if (delBtn) {
+    const uid = delBtn.getAttribute("data-delete-user");
+    const uname = delBtn.getAttribute("data-username") || "该用户";
+    if (!confirm(`确定永久删除用户「${uname}」及其个人历史对话？`)) return;
+    const res = await apiFetch(`/api/admin/users/${encodeURIComponent(uid)}`, { method: "DELETE" });
+    if (res.ok) await loadAdminOverview();
+  }
+});
+
+// ---------------- 企业管理员：本企业成员名单与成员邀请码 ----------------
+let currentOrgInfoCache = null;
+
+async function loadOrgTeamModal() {
+  try {
+    const res = await apiFetch("/api/org/info");
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "加载企业成员失败");
+    currentOrgInfoCache = data.organization || null;
+    const org = data.organization || {};
+    const members = Array.isArray(data.members) ? data.members : [];
+    const titleEl = document.getElementById("orgTeamTitle");
+    const codeEl = document.getElementById("txtOrgMemberInvite");
+    const metaEl = document.getElementById("orgTeamMetaText");
+    const listEl = document.getElementById("orgTeamMemberList");
+
+    if (titleEl) titleEl.textContent = `${org.name || "企业"} · 成员管理`;
+    if (codeEl) codeEl.textContent = org.memberInviteCode || "--";
+    if (metaEl) {
+      metaEl.textContent = `当前共 ${members.length} 名成员 · 企业共享知识库已存 ${Number(org.docCount || 0)} / ${Number(org.maxDocs || 120)} 份资料`;
+    }
+    if (listEl) {
+      listEl.innerHTML = members
+        .map((m) => {
+          const isAdm = m.role === "org_admin";
+          return `
+            <div class="admin-user-card">
+              <div class="admin-card-head">
+                <div>
+                  <span class="admin-card-title">${escapeHtml(m.username)}</span>
+                  <span class="role-pill ${isAdm ? "org-admin" : "org-member"}">${isAdm ? "企业管理员（可维护知识库）" : "企业成员（知识库只读）"}</span>
+                </div>
+                ${
+                  !isAdm
+                    ? `<button class="btn btn-ghost btn-mini btn-destructive-text" type="button" data-remove-org-member="${escapeHtml(m.id)}" data-username="${escapeHtml(m.username)}">移出企业</button>`
+                    : `<span class="muted-text">负责人</span>`
+                }
+              </div>
+            </div>`;
+        })
+        .join("");
+    }
+  } catch (err) {
+    alert(err.message);
+  }
+}
+
+document.getElementById("btnOpenOrgTeam")?.addEventListener("click", async () => {
+  document.getElementById("orgTeamModal")?.classList.remove("hidden");
+  await loadOrgTeamModal();
+});
+
+document.getElementById("btnCopyOrgMemberInvite")?.addEventListener("click", async (e) => {
+  const code = currentOrgInfoCache?.memberInviteCode || "";
+  if (code && (await copyTextToClipboard(code))) {
+    e.target.textContent = "✓ 已复制";
+    setTimeout(() => { e.target.textContent = "复制"; }, 1400);
+  }
+});
+
+document.getElementById("orgTeamMemberList")?.addEventListener("click", async (e) => {
+  const rmBtn = e.target.closest("[data-remove-org-member]");
+  if (!rmBtn) return;
+  const uid = rmBtn.getAttribute("data-remove-org-member");
+  const uname = rmBtn.getAttribute("data-username") || "该成员";
+  if (!confirm(`确定将「${uname}」移出本企业？移出后该账号将失去本企业知识库访问权，转为普通个人用户。`)) return;
+  const res = await apiFetch(`/api/org/members/${encodeURIComponent(uid)}`, { method: "DELETE" });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    alert(data.detail || "移除失败");
+    return;
+  }
+  await loadOrgTeamModal();
+});
+
 const elBtnOpenGuestConfig = document.getElementById("btnOpenGuestConfig");
 if (elBtnOpenGuestConfig) {
   elBtnOpenGuestConfig.addEventListener("click", () => {
-    if (!isGuestRole()) {
+    if (isSuperAdminRole()) {
       document.getElementById("guestModal").classList.remove("hidden");
     }
   });
@@ -3391,7 +4196,7 @@ function syncGuestLogBadge(count) {
   if (!badge) return;
   const n = Math.max(0, Number(count) || 0);
   badge.textContent = String(n);
-  badge.classList.toggle("hidden", isGuestRole() || n === 0);
+  badge.classList.toggle("hidden", !isSuperAdminRole() || n === 0);
 }
 
 function formatGuestLogTime(tsMs) {
@@ -3489,7 +4294,7 @@ function renderGuestLogsModal() {
 }
 
 async function loadGuestLogs() {
-  if (isGuestRole()) return;
+  if (!isSuperAdminRole()) return;
   try {
     const res = await apiFetch("/api/guest-logs");
     if (!res.ok) return;
@@ -3502,7 +4307,7 @@ async function loadGuestLogs() {
 const elBtnOpenGuestLogs = document.getElementById("btnOpenGuestLogs");
 if (elBtnOpenGuestLogs) {
   elBtnOpenGuestLogs.addEventListener("click", async () => {
-    if (isGuestRole()) return;
+    if (!isSuperAdminRole()) return;
     document.getElementById("guestLogsModal")?.classList.remove("hidden");
     await loadGuestLogs();
   });
@@ -3594,12 +4399,14 @@ if (elBtnDisableGuest) {
 
 const authLoginBtn = document.getElementById("btnAuthLogin");
 if (authLoginBtn) authLoginBtn.addEventListener("click", submitAuthToken);
-const authTokenInput = document.getElementById("authTokenInput");
-if (authTokenInput) {
-  authTokenInput.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") submitAuthToken();
-  });
-}
+["authUsernameInput", "authTokenInput", "authInviteInput"].forEach((id) => {
+  const el = document.getElementById(id);
+  if (el) {
+    el.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") submitAuthToken();
+    });
+  }
+});
 const lockBtn = document.getElementById("btnLock");
 if (lockBtn) {
   lockBtn.addEventListener("click", async () => {
@@ -3608,9 +4415,18 @@ if (lockBtn) {
     } catch (err) {
       // 忽略网络错误，刷新后由服务端状态决定
     }
+    sessionStorage.removeItem("lumina-super-kb-scope");
+    sessionStorage.removeItem(GUEST_ACTIVE_SESSION_KEY);
     location.reload();
   });
 }
+
+// 临时访客 30 分钟空闲检测（使用不续期 touched_at 的 /api/status 轮询，超时后页面自动清零）
+setInterval(() => {
+  if (isGuestRole() && !hasAnyActiveStream()) {
+    refreshStatus();
+  }
+}, 60000);
 
 renderSessionList();
 refreshStatus();
