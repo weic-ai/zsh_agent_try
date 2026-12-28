@@ -468,6 +468,98 @@ class SessionStore:
             cur = conn.execute("DELETE FROM sessions WHERE owner_id = ?", (owner,))
             return int(cur.rowcount or 0)
 
+    def count_non_super_admin_sessions(self) -> int:
+        """统计所有已注册用户（不含平台超管自身）的云端会话总数."""
+        self.ensure_schema()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM sessions WHERE owner_id != 'super_admin' AND owner_id != ''"
+            ).fetchone()
+            return int(row[0] or 0) if row is not None else 0
+
+    def list_non_super_admin_sessions(
+        self,
+        limit: int = 200,
+        owner_id_filter: str = "",
+    ) -> list[dict[str, Any]]:
+        """列出所有已注册用户（或指定 user_id）的云端历史会话及消息明细，供平台超管统一查看审计."""
+        self.ensure_schema()
+        cap = max(1, min(int(limit or 200), 500))
+        target_owner = (owner_id_filter or "").strip()
+        with self._lock, self._connect() as conn:
+            if target_owner and target_owner != "super_admin":
+                rows = conn.execute(
+                    """
+                    SELECT id, title, created_at, updated_at, rev, owner_id
+                    FROM sessions
+                    WHERE owner_id = ?
+                    ORDER BY updated_at DESC
+                    LIMIT ?
+                    """,
+                    (target_owner, cap),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, title, created_at, updated_at, rev, owner_id
+                    FROM sessions
+                    WHERE owner_id != 'super_admin' AND owner_id != ''
+                    ORDER BY updated_at DESC
+                    LIMIT ?
+                    """,
+                    (cap,),
+                ).fetchall()
+
+            if not rows:
+                return []
+
+            db_sids = [r["id"] for r in rows]
+            placeholders = ",".join("?" for _ in db_sids)
+            msg_rows = conn.execute(
+                f"""
+                SELECT id, session_id, role, content, quote_excerpt, reasoning, reasoning_ms
+                FROM messages
+                WHERE session_id IN ({placeholders})
+                ORDER BY session_id, seq ASC
+                """,
+                db_sids,
+            ).fetchall()
+
+            msgs_by_sid: dict[str, list[dict[str, Any]]] = {sid: [] for sid in db_sids}
+            for mr in msg_rows:
+                sid_val = mr["session_id"]
+                item: dict[str, Any] = {
+                    "id": self._strip_sid_prefix(sid_val, mr["id"]),
+                    "role": mr["role"],
+                    "content": mr["content"],
+                }
+                if mr["quote_excerpt"]:
+                    item["quoteExcerpt"] = mr["quote_excerpt"]
+                if mr["reasoning"]:
+                    item["reasoning"] = mr["reasoning"]
+                    if mr["reasoning_ms"]:
+                        item["reasoningMs"] = int(mr["reasoning_ms"])
+                msgs_by_sid[sid_val].append(item)
+
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                db_sid = r["id"]
+                owner = str(r["owner_id"] or "")
+                msgs = msgs_by_sid.get(db_sid, [])
+                out.append(
+                    {
+                        "id": db_sid,
+                        "sessionId": self._client_sid(owner, db_sid),
+                        "ownerId": owner,
+                        "title": r["title"],
+                        "createdAt": int(r["created_at"]),
+                        "updatedAt": int(r["updated_at"]),
+                        "messageCount": len(msgs),
+                        "messages": msgs,
+                    }
+                )
+            return out
+
     def clear_all(self, owner_id: str = "super_admin") -> int:
         self.ensure_schema()
         owner = self._norm_owner(owner_id)

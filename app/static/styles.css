@@ -3587,6 +3587,42 @@ input:focus,
   color: #d70015;
 }
 
+.audit-log-tabs {
+  flex-shrink: 0;
+  margin-bottom: 8px;
+}
+
+.guest-logs-toolbar-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.audit-user-filter-select {
+  height: 30px;
+  max-width: 240px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--separator, rgba(60, 60, 67, 0.16));
+  background: var(--surface, #ffffff);
+  color: var(--label, #1d1d1f);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.guest-msg-reasoning {
+  margin-bottom: 6px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: rgba(120, 120, 128, 0.08);
+  color: var(--label-2, rgba(60, 60, 67, 0.78));
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
 @media (max-width: 720px) {
   .top-scope-select {
     max-width: 120px;
@@ -3594,5 +3630,9 @@ input:focus,
 
   .admin-new-org-bar {
     flex-direction: column;
+  }
+
+  .audit-user-filter-select {
+    max-width: 100%;
   }
 }

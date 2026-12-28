@@ -1563,15 +1563,57 @@ def _resolve_guest_audit_ids(request: Request, client_session_id: str = "") -> t
 
 
 @app.get("/api/guest-logs")
-async def list_guest_chat_logs(request: Request) -> dict:
+async def list_guest_chat_logs(request: Request, owner_id: str = "") -> dict:
     _require_super_admin(request)
-    store = _guest_log_store()
-    sessions = await asyncio.to_thread(store.list_sessions, 100)
+    g_store = _guest_log_store()
+    guest_sessions = await asyncio.to_thread(g_store.list_sessions, 100)
+    raw_user_sessions = await asyncio.to_thread(_session_store().list_non_super_admin_sessions, 200, owner_id)
+    users = await asyncio.to_thread(_user_org_store().list_users)
+    user_map = {u["id"]: u for u in users}
+
+    enriched_user_sessions: list[dict[str, Any]] = []
+    for s in raw_user_sessions:
+        uid = s.get("ownerId", "")
+        uinfo = user_map.get(uid)
+        enriched_user_sessions.append(
+            {
+                **s,
+                "username": uinfo["username"] if uinfo else f"已删除用户({uid[:6]})",
+                "role": uinfo["role"] if uinfo else "personal",
+                "orgId": uinfo["orgId"] if uinfo else "",
+                "orgName": uinfo["orgName"] if uinfo else "",
+            }
+        )
+
     return {
         "ok": True,
-        "retention_days": store.retention_days,
-        "sessions": sessions,
+        "retention_days": g_store.retention_days,
+        "sessions": guest_sessions,
+        "guest_sessions": guest_sessions,
+        "user_sessions": enriched_user_sessions,
+        "users": [
+            {
+                "id": u["id"],
+                "username": u["username"],
+                "role": u["role"],
+                "orgId": u["orgId"],
+                "orgName": u["orgName"],
+            }
+            for u in users
+        ],
     }
+
+
+@app.delete("/api/admin/user-sessions/{owner_id}/{client_session_id}")
+async def admin_delete_registered_user_session(owner_id: str, client_session_id: str, request: Request) -> dict:
+    _require_super_admin(request)
+    clean_owner = (owner_id or "").strip()
+    if not clean_owner or clean_owner == "super_admin":
+        raise HTTPException(status_code=400, detail="无效的目标用户")
+    deleted = await asyncio.to_thread(_session_store().delete_session, client_session_id, clean_owner)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="该对话记录不存在或已被删除")
+    return {"ok": True, "deleted": True}
 
 
 @app.delete("/api/guest-logs")
@@ -1678,7 +1720,9 @@ async def get_status(request: Request, kb_scope: str = "") -> dict:
             {"id": ADMIN_PRIVATE_SCOPE, "name": "我的私有知识库"},
             *[{"id": o["id"], "name": f"企业：{o['name']}"} for o in orgs],
         ]
-        guest_log_count = await asyncio.to_thread(_guest_log_store().count_sessions)
+        guest_only_count = await asyncio.to_thread(_guest_log_store().count_sessions)
+        reg_user_chat_count = await asyncio.to_thread(_session_store().count_non_super_admin_sessions)
+        guest_log_count = guest_only_count + reg_user_chat_count
     else:
         active_scope = p.org_id
         available_scopes = [{"id": p.org_id, "name": f"企业：{p.org_name}"}]

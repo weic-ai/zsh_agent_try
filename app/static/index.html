@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Lumina Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261229a" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261229b" />
 </head>
 <body>
   <div class="app-shell" id="appShell">
@@ -97,7 +97,7 @@
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
             <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
           </svg>
-          <span>访客记录</span>
+          <span>对话记录</span>
           <span id="guestLogCountBadge" class="sidebar-nav-badge hidden">0</span>
         </button>
       </nav>
@@ -504,21 +504,30 @@
     <div class="modal guest-logs-modal">
       <div class="modal-header">
         <div class="guest-logs-title-wrap">
-          <h3>访客对话记录</h3>
-          <span class="guest-log-ttl-pill">3 天自动清除</span>
+          <h3>用户与访客对话记录</h3>
+          <span id="guestLogTtlPill" class="guest-log-ttl-pill">云端对话审计</span>
         </div>
-        <button class="close-btn" data-close="guestLogsModal" type="button" aria-label="关闭访客对话记录">✕</button>
+        <button class="close-btn" data-close="guestLogsModal" type="button" aria-label="关闭对话记录">✕</button>
+      </div>
+      <div class="auth-role-tabs admin-manage-tabs audit-log-tabs" id="auditLogTabs" role="tablist">
+        <button class="auth-role-tab active" data-audit-tab="users" type="button" role="tab">已注册用户 <span id="auditUserCountTag" class="count-tag">0</span></button>
+        <button class="auth-role-tab" data-audit-tab="guests" type="button" role="tab">临时访客 <span id="auditGuestCountTag" class="count-tag">0</span></button>
       </div>
       <div class="guest-logs-toolbar">
-        <span id="guestLogsSummaryText" class="muted-text">最近 3 天暂无访客对话</span>
+        <div class="guest-logs-toolbar-left">
+          <select id="auditUserFilterSelect" class="audit-user-filter-select" aria-label="按注册用户筛选">
+            <option value="">全部注册用户</option>
+          </select>
+          <span id="guestLogsSummaryText" class="muted-text">暂无对话记录</span>
+        </div>
         <div class="guest-logs-toolbar-actions">
           <button id="btnRefreshGuestLogs" class="btn btn-ghost btn-mini" type="button">刷新</button>
-          <button id="btnClearAllGuestLogs" class="btn btn-ghost btn-mini btn-destructive-text" type="button">一键清空</button>
+          <button id="btnClearAllGuestLogs" class="btn btn-ghost btn-mini btn-destructive-text hidden" type="button">一键清空访客记录</button>
         </div>
       </div>
-      <div id="guestLogsEmpty" class="guest-logs-empty">最近 3 天内暂无访客对话记录</div>
+      <div id="guestLogsEmpty" class="guest-logs-empty">暂无对话记录</div>
       <div id="guestLogsSplit" class="guest-logs-split hidden">
-        <div id="guestLogsSessionList" class="guest-logs-list" role="listbox" aria-label="访客会话列表"></div>
+        <div id="guestLogsSessionList" class="guest-logs-list" role="listbox" aria-label="会话列表"></div>
         <div id="guestLogsMessagePane" class="guest-logs-detail"></div>
       </div>
     </div>
@@ -601,14 +610,14 @@
       </div>
       <p id="authGateMsg" class="modal-tip auth-role-hint hidden"></p>
       <div id="authUsernameWrap" class="auth-field-wrap">
-        <input id="authUsernameInput" type="text" autocomplete="username" placeholder="用户名" />
+        <input id="authUsernameInput" type="text" autocomplete="username" placeholder="请输入用户名" />
       </div>
       <div class="pwd-input-wrap">
-        <input id="authTokenInput" type="password" autocomplete="current-password" placeholder="密码" />
+        <input id="authTokenInput" type="password" autocomplete="current-password" placeholder="请输入密码" />
         <button id="btnToggleAuthPwd" class="pwd-eye-btn" type="button" aria-label="显示或隐藏密码">显示</button>
       </div>
       <div id="authInviteWrap" class="auth-field-wrap hidden">
-        <input id="authInviteInput" type="text" autocomplete="off" placeholder="邀请码" />
+        <input id="authInviteInput" type="text" autocomplete="off" placeholder="请输入邀请码" />
       </div>
       <div class="modal-footer">
         <button id="btnAuthLogin" class="btn btn-primary auth-submit-btn" type="button">登录</button>
@@ -616,6 +625,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261229a"></script>
+  <script src="/static/app.js?v=20261229b"></script>
 </body>
 </html>

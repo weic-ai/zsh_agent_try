@@ -3581,10 +3581,10 @@ function syncAuthRoleUI() {
     if (userWrap) userWrap.classList.add("hidden");
     if (inviteWrap) inviteWrap.classList.add("hidden");
     if (pwdInp) {
-      pwdInp.placeholder = "访客密码";
+      pwdInp.placeholder = "请输入访客密码";
       pwdInp.autocomplete = "current-password";
     }
-    if (btn) btn.textContent = "进入";
+    if (btn) btn.textContent = "以临时访客进入";
     if (!authConfigState.guest_configured) {
       setAuthGateError("暂未开启访客通道");
       if (btn) btn.disabled = true;
@@ -3595,13 +3595,13 @@ function syncAuthRoleUI() {
   } else if (authGateSelectedRole === "register") {
     if (userWrap) userWrap.classList.remove("hidden");
     if (inviteWrap) inviteWrap.classList.remove("hidden");
-    if (userInp) userInp.placeholder = "用户名";
+    if (userInp) userInp.placeholder = "设置用户名（2~32 位中英文、数字或下划线）";
     if (pwdInp) {
-      pwdInp.placeholder = "密码";
+      pwdInp.placeholder = "设置登录密码（至少 6 位字符）";
       pwdInp.autocomplete = "new-password";
     }
-    if (inviteInp) inviteInp.placeholder = "邀请码";
-    if (btn) btn.textContent = "注册";
+    if (inviteInp) inviteInp.placeholder = "请输入注册邀请码";
+    if (btn) btn.textContent = "注册并进入";
     if (authConfigState.registration_enabled === false) {
       setAuthGateError("暂未开放新用户注册");
       if (btn) btn.disabled = true;
@@ -3612,9 +3612,9 @@ function syncAuthRoleUI() {
   } else {
     if (userWrap) userWrap.classList.remove("hidden");
     if (inviteWrap) inviteWrap.classList.add("hidden");
-    if (userInp) userInp.placeholder = "用户名";
+    if (userInp) userInp.placeholder = "请输入用户名";
     if (pwdInp) {
-      pwdInp.placeholder = "密码";
+      pwdInp.placeholder = "请输入密码";
       pwdInp.autocomplete = "current-password";
     }
     if (btn) btn.textContent = "登录";
@@ -3873,6 +3873,7 @@ function renderAdminOverviewModal() {
               <div class="admin-card-head">
                 <select data-user-assignment="${escapeHtml(u.id)}" aria-label="调整用户身份与所属企业">${assignOptions}</select>
                 <div class="admin-card-actions">
+                  <button class="btn btn-ghost btn-mini" type="button" data-view-user-chats="${escapeHtml(u.id)}">查看对话</button>
                   <button class="btn btn-ghost btn-mini" type="button" data-reset-user-pwd="${escapeHtml(u.id)}" data-username="${escapeHtml(u.username)}">重置密码</button>
                   <button class="btn btn-ghost btn-mini" type="button" data-toggle-user-disable="${escapeHtml(u.id)}" data-cur-disabled="${u.disabled ? "1" : "0"}">${u.disabled ? "启用" : "禁用"}</button>
                   <button class="btn btn-ghost btn-mini btn-destructive-text" type="button" data-delete-user="${escapeHtml(u.id)}" data-username="${escapeHtml(u.username)}">删除</button>
@@ -4062,6 +4063,18 @@ document.getElementById("adminUserList")?.addEventListener("change", async (e) =
 });
 
 document.getElementById("adminUserList")?.addEventListener("click", async (e) => {
+  const chatBtn = e.target.closest("[data-view-user-chats]");
+  if (chatBtn) {
+    const uid = chatBtn.getAttribute("data-view-user-chats") || "";
+    document.getElementById("adminManageModal")?.classList.add("hidden");
+    activeAuditTab = "users";
+    auditUserFilterId = uid;
+    selectedUserChatLogId = "";
+    document.getElementById("guestLogsModal")?.classList.remove("hidden");
+    await loadGuestLogs();
+    return;
+  }
+
   const pwdBtn = e.target.closest("[data-reset-user-pwd]");
   if (pwdBtn) {
     const uid = pwdBtn.getAttribute("data-reset-user-pwd");
@@ -4191,7 +4204,12 @@ if (elBtnOpenGuestConfig) {
 }
 
 let guestLogsCache = [];
+let userChatLogsCache = [];
+let auditUsersDirectory = [];
+let activeAuditTab = "users"; // "users" | "guests"
+let auditUserFilterId = "";
 let selectedGuestLogId = "";
+let selectedUserChatLogId = "";
 
 function syncGuestLogBadge(count) {
   const badge = document.getElementById("guestLogCountBadge");
@@ -4221,6 +4239,13 @@ function formatGuestExpireRemain(expiresAtMs) {
   return `${totalHours}小时后自动清除`;
 }
 
+function formatAuditUserLabel(u) {
+  if (!u) return "未知用户";
+  if (u.role === "org_admin") return `🏢 ${u.orgName || "企业"} · ${u.username}（管理员）`;
+  if (u.role === "org_member") return `🏢 ${u.orgName || "企业"} · ${u.username}`;
+  return `👤 ${u.username}`;
+}
+
 function renderGuestLogsModal() {
   const emptyEl = document.getElementById("guestLogsEmpty");
   const splitEl = document.getElementById("guestLogsSplit");
@@ -4228,13 +4253,127 @@ function renderGuestLogsModal() {
   const paneEl = document.getElementById("guestLogsMessagePane");
   const sumEl = document.getElementById("guestLogsSummaryText");
   const clearBtn = document.getElementById("btnClearAllGuestLogs");
+  const ttlPill = document.getElementById("guestLogTtlPill");
+  const userFilterSel = document.getElementById("auditUserFilterSelect");
+  const userCountTag = document.getElementById("auditUserCountTag");
+  const guestCountTag = document.getElementById("auditGuestCountTag");
 
-  syncGuestLogBadge(guestLogsCache.length);
-  if (clearBtn) clearBtn.disabled = guestLogsCache.length === 0;
+  if (userCountTag) userCountTag.textContent = String(userChatLogsCache.length);
+  if (guestCountTag) guestCountTag.textContent = String(guestLogsCache.length);
+  syncGuestLogBadge(userChatLogsCache.length + guestLogsCache.length);
+
+  document.querySelectorAll("#auditLogTabs .auth-role-tab").forEach((tab) => {
+    const active = tab.getAttribute("data-audit-tab") === activeAuditTab;
+    tab.classList.toggle("active", active);
+  });
+
+  if (activeAuditTab === "users") {
+    if (ttlPill) ttlPill.textContent = "已注册用户云端记录";
+    if (clearBtn) clearBtn.classList.add("hidden");
+    if (userFilterSel) {
+      userFilterSel.classList.remove("hidden");
+      const validIds = new Set(auditUsersDirectory.map((u) => u.id));
+      if (auditUserFilterId && !validIds.has(auditUserFilterId)) {
+        auditUserFilterId = "";
+      }
+      userFilterSel.innerHTML = [
+        `<option value="">全部注册用户 (${auditUsersDirectory.length})</option>`,
+        ...auditUsersDirectory.map(
+          (u) =>
+            `<option value="${escapeHtml(u.id)}"${u.id === auditUserFilterId ? " selected" : ""}>${escapeHtml(formatAuditUserLabel(u))}</option>`
+        ),
+      ].join("");
+    }
+
+    const filtered = auditUserFilterId
+      ? userChatLogsCache.filter((s) => s.ownerId === auditUserFilterId)
+      : userChatLogsCache;
+
+    if (!filtered.length) {
+      if (sumEl) sumEl.textContent = auditUserFilterId ? "该用户暂无对话记录" : "暂无已注册用户对话记录";
+      if (emptyEl) {
+        emptyEl.textContent = auditUserFilterId ? "该注册用户尚未发起任何云端对话" : "暂无已注册用户的对话记录";
+        emptyEl.classList.remove("hidden");
+      }
+      if (splitEl) splitEl.classList.add("hidden");
+      if (listEl) listEl.innerHTML = "";
+      if (paneEl) paneEl.innerHTML = "";
+      return;
+    }
+
+    const totalMsgs = filtered.reduce((acc, s) => acc + (Array.isArray(s.messages) ? s.messages.length : 0), 0);
+    if (sumEl) sumEl.textContent = `共 ${filtered.length} 段会话（${totalMsgs} 条消息）`;
+    if (emptyEl) emptyEl.classList.add("hidden");
+    if (splitEl) splitEl.classList.remove("hidden");
+
+    if (!selectedUserChatLogId || !filtered.some((s) => s.id === selectedUserChatLogId)) {
+      selectedUserChatLogId = filtered[0].id;
+    }
+
+    if (listEl) {
+      listEl.innerHTML = filtered
+        .map((s) => {
+          const activeCls = s.id === selectedUserChatLogId ? " active" : "";
+          const whoTag = formatAuditUserLabel(s);
+          return `
+            <div class="guest-log-item${activeCls}" data-user-log-id="${escapeHtml(s.id)}" role="option" aria-selected="${s.id === selectedUserChatLogId ? "true" : "false"}">
+              <div class="guest-log-item-title">${escapeHtml(s.title || "用户对话")}</div>
+              <div class="guest-log-item-meta">${escapeHtml(whoTag)} · ${escapeHtml(formatGuestLogTime(s.updatedAt))}</div>
+              <button class="guest-log-item-del" type="button" data-del-user-owner="${escapeHtml(s.ownerId)}" data-del-user-csid="${escapeHtml(s.sessionId)}" title="删除此条会话记录" aria-label="删除此条会话记录">✕</button>
+            </div>
+          `;
+        })
+        .join("");
+    }
+
+    const activeSession = filtered.find((s) => s.id === selectedUserChatLogId) || filtered[0];
+    if (paneEl && activeSession) {
+      const msgs = Array.isArray(activeSession.messages) ? activeSession.messages : [];
+      const headHtml = `
+        <div class="guest-detail-head">
+          <span><strong>${escapeHtml(formatAuditUserLabel(activeSession))}</strong> · 创建于 ${escapeHtml(formatGuestLogTime(activeSession.createdAt))}</span>
+          <span>最后更新 ${escapeHtml(formatGuestLogTime(activeSession.updatedAt))} · ${msgs.length} 条消息</span>
+        </div>
+      `;
+      const bodyHtml = msgs
+        .map((m) => {
+          const isUser = m.role === "user";
+          const who = isUser ? (activeSession.username || "注册用户") : "Lumina 回复";
+          const reasonHtml =
+            !isUser && m.reasoning
+              ? `<div class="guest-msg-reasoning">💭 思考过程：${escapeHtml(m.reasoning)}</div>`
+              : "";
+          return `
+            <div class="guest-msg-card ${isUser ? "role-user" : "role-assistant"}">
+              <div class="guest-msg-head">
+                <span>${escapeHtml(who)}</span>
+                <span>${m.quoteExcerpt ? `追问引用：${escapeHtml(String(m.quoteExcerpt).slice(0, 32))}` : ""}</span>
+              </div>
+              ${reasonHtml}
+              <div class="guest-msg-body">${escapeHtml(m.content || "")}</div>
+            </div>
+          `;
+        })
+        .join("");
+      paneEl.innerHTML = headHtml + bodyHtml;
+    }
+    return;
+  }
+
+  // 临时访客（3 天自动清除）
+  if (ttlPill) ttlPill.textContent = "3 天自动清除";
+  if (userFilterSel) userFilterSel.classList.add("hidden");
+  if (clearBtn) {
+    clearBtn.classList.remove("hidden");
+    clearBtn.disabled = guestLogsCache.length === 0;
+  }
 
   if (!guestLogsCache.length) {
     if (sumEl) sumEl.textContent = "最近 3 天暂无访客对话";
-    if (emptyEl) emptyEl.classList.remove("hidden");
+    if (emptyEl) {
+      emptyEl.textContent = "最近 3 天内暂无临时访客对话记录";
+      emptyEl.classList.remove("hidden");
+    }
     if (splitEl) splitEl.classList.add("hidden");
     if (listEl) listEl.innerHTML = "";
     if (paneEl) paneEl.innerHTML = "";
@@ -4301,15 +4440,40 @@ async function loadGuestLogs() {
     const res = await apiFetch("/api/guest-logs");
     if (!res.ok) return;
     const data = await res.json();
-    guestLogsCache = Array.isArray(data.sessions) ? data.sessions : [];
+    guestLogsCache = Array.isArray(data.guest_sessions)
+      ? data.guest_sessions
+      : (Array.isArray(data.sessions) ? data.sessions : []);
+    userChatLogsCache = Array.isArray(data.user_sessions) ? data.user_sessions : [];
+    auditUsersDirectory = Array.isArray(data.users) ? data.users : [];
+    if (activeAuditTab === "users" && !userChatLogsCache.length && guestLogsCache.length && !auditUserFilterId) {
+      activeAuditTab = "guests";
+    }
     renderGuestLogsModal();
   } catch (_) {}
 }
+
+document.querySelectorAll("#auditLogTabs .auth-role-tab").forEach((tab) => {
+  tab.addEventListener("click", () => {
+    activeAuditTab = tab.getAttribute("data-audit-tab") === "guests" ? "guests" : "users";
+    renderGuestLogsModal();
+    const paneEl = document.getElementById("guestLogsMessagePane");
+    if (paneEl) paneEl.scrollTop = 0;
+  });
+});
+
+document.getElementById("auditUserFilterSelect")?.addEventListener("change", (e) => {
+  auditUserFilterId = e.target.value || "";
+  selectedUserChatLogId = "";
+  renderGuestLogsModal();
+  const paneEl = document.getElementById("guestLogsMessagePane");
+  if (paneEl) paneEl.scrollTop = 0;
+});
 
 const elBtnOpenGuestLogs = document.getElementById("btnOpenGuestLogs");
 if (elBtnOpenGuestLogs) {
   elBtnOpenGuestLogs.addEventListener("click", async () => {
     if (!isSuperAdminRole()) return;
+    auditUserFilterId = "";
     document.getElementById("guestLogsModal")?.classList.remove("hidden");
     await loadGuestLogs();
   });
@@ -4324,7 +4488,7 @@ const elBtnClearAllGuestLogs = document.getElementById("btnClearAllGuestLogs");
 if (elBtnClearAllGuestLogs) {
   elBtnClearAllGuestLogs.addEventListener("click", async () => {
     if (!guestLogsCache.length) return;
-    if (!confirm(`确定一键清空全部 ${guestLogsCache.length} 段访客对话记录吗？`)) return;
+    if (!confirm(`确定一键清空全部 ${guestLogsCache.length} 段临时访客对话记录吗？（已注册用户对话不受影响）`)) return;
     const res = await apiFetch("/api/guest-logs", { method: "DELETE" });
     if (res.ok) {
       guestLogsCache = [];
@@ -4337,6 +4501,32 @@ if (elBtnClearAllGuestLogs) {
 const elGuestLogsSessionList = document.getElementById("guestLogsSessionList");
 if (elGuestLogsSessionList) {
   elGuestLogsSessionList.addEventListener("click", async (e) => {
+    const delUserBtn = e.target.closest("[data-del-user-owner]");
+    if (delUserBtn) {
+      e.stopPropagation();
+      const ownerId = delUserBtn.getAttribute("data-del-user-owner") || "";
+      const csid = delUserBtn.getAttribute("data-del-user-csid") || "";
+      if (!ownerId || !csid) return;
+      if (!confirm("确定删除该注册用户的这条对话记录吗？")) return;
+      const res = await apiFetch(
+        `/api/admin/user-sessions/${encodeURIComponent(ownerId)}/${encodeURIComponent(csid)}`,
+        { method: "DELETE" }
+      );
+      if (res.ok) {
+        const dbSid = `${ownerId}::${csid}`;
+        userChatLogsCache = userChatLogsCache.filter((s) => s.id !== dbSid);
+        renderGuestLogsModal();
+      }
+      return;
+    }
+    const userItem = e.target.closest("[data-user-log-id]");
+    if (userItem) {
+      selectedUserChatLogId = userItem.getAttribute("data-user-log-id") || "";
+      renderGuestLogsModal();
+      const paneEl = document.getElementById("guestLogsMessagePane");
+      if (paneEl) paneEl.scrollTop = 0;
+      return;
+    }
     const delBtn = e.target.closest("[data-del-guest-sid]");
     if (delBtn) {
       e.stopPropagation();
