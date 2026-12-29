@@ -29,7 +29,7 @@ pip install -r requirements.txt
 
 ### 2.2 启动服务
 
-Windows 可直接双击 `一键启动网页版_Lumina.bat`（或 `一键启动_Lumina.bat`），也可通过命令行运行：
+Windows 可直接双击 `一键启动网页版_Lumina.bat`，也可通过命令行运行：
 
 ```bash
 python launch_web.py
@@ -46,12 +46,9 @@ python launch_web.py
 | **DeepSeek 官方** | 配置 `DEEPSEEK_API_KEY` | 直连 `api.deepseek.com` |
 | **OpenAI 兼容接口** | 配置 `LLM_API_KEY` + `LLM_BASE_URL` | 兼容任意标准 `/v1/chat/completions` 服务 |
 
-### 2.4 分阶段原理演示与压测脚本
+### 2.4 大规模知识库基准压测
 
 ```bash
-python examples/stage1_demo.py          # 工具反射、参数自纠错、并发与 Tracing
-python examples/stage2_rag_demo.py      # BM25 vs 向量检索 vs RRF 混合融合对比
-python examples/stage3_agent_demo.py    # StateGraph 四节点循环 + 引用幻觉拦截
 python examples/stress_test_large_kb.py # ~5,000 块大规模知识库压测（Recall@5 / 延迟 / 并发 QPS）
 ```
 
@@ -155,9 +152,10 @@ app/
     ├── index.html           # 响应式主工作台、三标签认证弹窗、知识库与多租户管理弹窗
     ├── styles.css           # Apple HIG 浅色设计系统与桌面/移动端响应式样式
     └── app.js               # 流式渲染（思考折叠面板 / 代码复制 / LaTeX）、跨端会话同步与权限状态管理
-examples/                    # 分阶段演示与 5,000 块知识库基准压测脚本
-launch_web.py                # 本地一键启动入口
-Dockerfile / render.yaml     # 容器化与云端部署配置
+examples/
+└── stress_test_large_kb.py  # 5,000 块知识库混合检索与增量缓存基准压测脚本
+launch_web.py                # 网页版一键启动入口（供 一键启动网页版_Lumina.bat 调用）
+Dockerfile                   # 容器化部署配置
 ```
 
 ---
